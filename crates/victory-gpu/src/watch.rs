@@ -349,7 +349,7 @@ struct Journal {
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     notes: Notes::new(),
-    ahead: Ahead::new(),
+    ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
 });
@@ -693,12 +693,12 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.ahead.set(asked);
+        j.ahead = asked;
         return;
     }
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
-    j.ahead.set(asked);
+    j.ahead = asked;
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.notes.note(page, parts, now);
@@ -877,7 +877,7 @@ pub(crate) fn ask_ahead_done() {
     // Renderer port #7: nothing to change is seen shared.
     if port_journal() {
         let j = journal();
-        if j.kept || j.ahead.ranges.is_empty() {
+        if j.kept || j.ahead.is_empty() {
             port7_count(P7_SKIPPED, 1);
             return;
         }
@@ -930,7 +930,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
     let mut ahead = {
         let mut j = journal_mut();
-        j.ahead.take()
+        std::mem::take(&mut j.ahead)
     };
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
@@ -961,7 +961,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.kept = !ahead.is_empty();
-        j.ahead.set(ahead);
+        j.ahead = ahead;
         return;
     }
     let mut j = journal_mut();
@@ -971,7 +971,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         j.notes.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
-    j.ahead.set(ahead);
+    j.ahead = ahead;
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -1055,7 +1055,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
+    j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, j.notes.range(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1068,7 +1068,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, j.notes.range(first, last)));
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
@@ -1190,7 +1190,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.holds(first, last) {
+    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
