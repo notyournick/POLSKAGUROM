@@ -189,11 +189,31 @@ fn sync_aside() -> bool {
 /// found all of them: 8 ms waited for (run cpu-2). A round made meanwhile
 /// leaves it those written since.
 #[cfg(windows)]
+pub(crate) fn parse_sync_early_ms(env_val: Option<&str>) -> Option<u64> {
+    let Some(raw) = env_val else {
+        return Some(6);
+    };
+    let trimmed = raw.trim();
+    if trimmed == "0" {
+        return None;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(v) => Some(v.clamp(1, 50)),
+        Err(_) => Some(6),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn coalesce_sync_done(done: u64, target: u64) -> u64 {
+    done.max(target)
+}
+
+#[cfg(windows)]
 fn sync_early() -> Option<std::time::Duration> {
     static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| {
-        let ms = std::env::var("VICTORY_HEAP_SYNC_EARLY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4u64);
-        (ms > 0).then(|| std::time::Duration::from_millis(ms))
+        parse_sync_early_ms(std::env::var("VICTORY_HEAP_SYNC_EARLY").ok().as_deref())
+            .map(std::time::Duration::from_millis)
     })
 }
 
@@ -219,10 +239,11 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends.
-            struct Over;
+            struct Over(u64);
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    r.1 = coalesce_sync_done(r.1, self.0);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -244,11 +265,13 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         break;
                     }
                 }
+                let target = r.0;
+                let prev_done = r.1;
                 drop(r);
-                let _over = asked.then(|| {
+                if target > prev_done {
                     last = std::time::Instant::now();
-                    Over
-                });
+                }
+                let _over = (target > prev_done).then_some(Over(target));
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 let _ = std::panic::catch_unwind(sync_heaps);
@@ -349,6 +372,9 @@ pub(crate) fn sync_heaps() {
                 parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
                 page += crate::watch::PAGE;
             }
+        }
+        if parts.is_empty() {
+            continue;
         }
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one

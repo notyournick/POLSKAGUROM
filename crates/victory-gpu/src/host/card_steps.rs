@@ -552,8 +552,8 @@ fn record(
 ) {
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    let mut sources: Vec<&ID3D12Resource> = Vec::new();
-    let mut dests: Vec<&ID3D12Resource> = Vec::new();
+    let mut sources: Vec<&ID3D12Resource> = Vec::with_capacity(reads.len());
+    let mut dests: Vec<&ID3D12Resource> = Vec::with_capacity(writes.len());
     for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
         for &(buffer, ..) in all {
             if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
@@ -563,7 +563,8 @@ fn record(
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-    let mut barriers = vec![transition(between, dest, constants)];
+    let mut barriers = Vec::with_capacity(1 + sources.len());
+    barriers.push(transition(between, dest, constants));
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
     // SAFETY: an open list; live buffers, and the callers' ranges lie in
@@ -703,14 +704,19 @@ impl Host {
             }));
             all
         };
+        if writers.is_empty() {
+            return Ok(None);
+        }
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
-        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
+        let mut places: HashMap<(usize, usize, usize, u32), u64> =
+            HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
-        let mut room = HashMap::default();
+        let mut held: HashMap<(usize, usize), Arc<Shadow>> =
+            HashMap::with_capacity_and_hasher(chosen.len().min(256), Default::default());
+        let mut room = HashMap::with_capacity_and_hasher(chosen.len().min(64), Default::default());
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {

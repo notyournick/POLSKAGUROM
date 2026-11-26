@@ -425,23 +425,22 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
-thread_local! {
-    /// Room to read a texture's memory into: one buffer per submitting
-    /// thread. Each texture kept its own, a second copy in memory of every
-    /// write-watched or partly mapped texture ever sampled, for the run.
-    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+/// Shared buffer to read a texture's memory into: avoids keeping a
+/// multi-megabyte buffer per worker thread.
+static SCRATCH: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// Calls `f` with `size` bytes of this thread's read buffer (their
+/// Calls `f` with `size` bytes of the shared read buffer (their
 /// contents are whatever the last texture left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
-        }
-        f(&mut read[..size])
-    })
+    let mut read = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if read.capacity() < size {
+        let add = size - read.len();
+        read.reserve_exact(add);
+    }
+    if read.len() < size {
+        read.resize(size, 0);
+    }
+    f(&mut read[..size])
 }
 
 /// Whether a texture all of whose memory is mapped is read through the
@@ -514,34 +513,58 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
+pub(crate) fn staging_effective_idle_ms(base_idle_ms: u64, live_bytes: u64, pressured: bool) -> u64 {
+    const MIB: u64 = 1 << 20;
+    if pressured || live_bytes >= 512 * MIB {
+        base_idle_ms.min(2_000)
+    } else if live_bytes >= 256 * MIB {
+        base_idle_ms.min(4_000)
+    } else {
+        base_idle_ms
+    }
+}
+
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
-        return;
-    };
-    if map.is_empty() {
-        return;
-    }
-    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
-    // A list that recorded an upload or a check holds the staging until it
-    // is reset: one only the table holds is named by no list, recorded or
-    // running.
-    let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
+    let pressured = crate::residency::pressured();
+    let live_bytes = live_staging_bytes();
+    {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_mut()
+            && !map.is_empty()
+        {
+            let idle_ms = staging_effective_idle_ms(
+                crate::host::ram_idle_ms(crate::residency::headroom()),
+                live_bytes,
+                pressured,
+            );
+            // A list that recorded an upload or a check holds the staging until it
+            // is reset: one only the table holds is named by no list, recorded or
+            // running.
+            let (mut went, mut bytes) = (0u64, 0u64);
+            map.retain(|_, s| {
+                let keep = Arc::strong_count(s) > 1
+                    || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+                if !keep {
+                    LET_GO[0].fetch_add(1, Relaxed);
+                    LET_GO[1].fetch_add(s.bytes, Relaxed);
+                    went += 1;
+                    bytes += s.bytes;
+                }
+                keep
+            });
+            if went > 0 {
+                crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+            }
         }
-        keep
-    });
-    if went > 0 {
-        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+    }
+    if pressured || live_staging_bytes() >= (512 << 20) {
+        let dropped = {
+            let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *scratch)
+        };
+        drop(dropped);
     }
 }
 

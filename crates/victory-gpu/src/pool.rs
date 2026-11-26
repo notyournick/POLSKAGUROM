@@ -30,16 +30,15 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
-const SPARE_KEPT: usize = 64;
-/// The same of blocks of staging buffers, which are the PC's memory: run
-/// crash-1 held 5.2 GB of them.
-const STAGING_KEPT: usize = 8;
+/// The same while the card has room ([`room`]): 512 MiB of them.
+const SPARE_KEPT: usize = 8;
+/// The same of blocks of staging buffers, which are the PC's memory.
+const STAGING_KEPT: usize = 4;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// [`SPARE_KEPT`] below 75 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
@@ -50,24 +49,42 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
+        for (idx, block) in pool.blocks.iter().enumerate() {
+            if let Some(block) = block
+                && block.free.whole(BLOCK)
+                && !pool.resting.iter().any(|r| r.1.block == idx)
+                && !block.memory.0.marked_evictable.swap(true, Ordering::Relaxed)
+            {
+                let (started, _) = crate::host::submissions();
+                crate::residency::set_pageable_evictable(block.memory.0.id, true, started);
+            }
+        }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
+        let staging_limit = staging_spare_limit(limit, pressure, crate::residency::critical_commit());
         pool.reclaim(tick, staging_limit, true);
     }
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+pub(crate) fn spares_for(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 75 => SPARE_KEPT,
         _ => SPARE,
     }
+}
+
+pub(crate) fn staging_spare_limit(base_limit: usize, pressured: bool, critical_commit: bool) -> usize {
+    if critical_commit {
+        0
+    } else if pressured {
+        1
+    } else {
+        base_limit.min(STAGING_KEPT)
+    }
+}
+
+fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    spares_for(memory, keep)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -346,7 +363,23 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+/// A tracked texture heap registered with `residency` for safe VRAM eviction.
+#[derive(Clone)]
+struct TrackedHeap(std::sync::Arc<TrackedHeapInner>);
+
+struct TrackedHeapInner {
+    heap: ID3D12Heap,
+    id: u64,
+    marked_evictable: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for TrackedHeapInner {
+    fn drop(&mut self) {
+        crate::residency::unregister_pageable(self.id);
+    }
+}
+
+static TEXTURES: Mutex<Pool<TrackedHeap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -522,31 +555,55 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    let (piece, tracked, again, was_evicted) = {
+        let mut pool = lock(&TEXTURES);
+        let (piece, tracked, again) = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            let h = heap?;
+            static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT_HEAP_ID.fetch_add(1, Ordering::Relaxed);
+            if let Ok(pageable) = h.cast::<ID3D12Pageable>() {
+                crate::residency::register_pageable(id, pageable, BLOCK);
+            }
+            Some(TrackedHeap(std::sync::Arc::new(TrackedHeapInner {
+                heap: h,
+                id,
+                marked_evictable: std::sync::atomic::AtomicBool::new(false),
+            })))
+        })?;
+        // Lock order: TEXTURES -> PAGEABLES. Pin before releasing TEXTURES so vram_tick cannot evict it.
+        let was_evicted = crate::residency::pin_pageable(tracked.0.id);
+        tracked.0.marked_evictable.store(false, Ordering::Relaxed);
+        (piece, tracked, again, was_evicted)
+    };
+    if was_evicted
+        && let Err(e) = crate::residency::touch_and_ensure_resident(device, tracked.0.id)
+    {
+        tracing::warn!(error = %e, "failed to restore evicted texture heap");
+        lock(&TEXTURES).give(piece, now());
+        return None;
+    }
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
-    // it is taken.
-    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    // it is taken and is pinned/resident above.
+    let result = unsafe { device.CreatePlacedResource(&tracked.0.heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
@@ -555,7 +612,7 @@ pub(crate) unsafe fn texture(
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&tracked.0.heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
@@ -564,7 +621,7 @@ pub(crate) unsafe fn texture(
                         piece.start,
                         piece.len,
                         piece.block,
-                        heap.as_raw() as usize,
+                        tracked.0.heap.as_raw() as usize,
                         now().saturating_sub(since) as f64 / 1e3,
                         crate::host::submissions()
                     )
@@ -599,8 +656,8 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100, 74, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 75, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }

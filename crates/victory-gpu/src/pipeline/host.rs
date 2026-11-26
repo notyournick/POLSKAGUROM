@@ -415,6 +415,15 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        let made = Self::create(shaders, g);
+        if made.is_some() {
+            // `VICTORY_DROP_DXIL=1`: the code was read to make the pipeline and is not needed again.
+            shaders.iter().for_each(|s| s.release_dxil());
+        }
+        made
+    }
+
+    fn create(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -523,9 +532,7 @@ impl HostPipeline {
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                     } else {
-                        slot == victory_shader::emit::SLOT_STRIDES
-                            || slot == victory_shader::emit::SLOT_TABLE_STRIDES
-                            || slot == victory_shader::emit::SLOT_MEMORY
+                        is_ours_root_srv(slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -599,14 +606,13 @@ impl HostPipeline {
                 return None;
             }
         };
+        // Held until the pipeline is made: the descriptions point into them.
+        let dxils: Vec<Arc<Vec<u8>>> = stages.iter().map(|(s, _)| s.dxil()).collect::<Option<_>>()?;
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            dxils.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |d| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: d.as_ptr().cast(),
+                BytecodeLength: d.len(),
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -706,9 +712,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = dxils.get(1).map(|d| &d[..]);
+            let vs = &dxils[0];
+            match victory_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -1521,4 +1527,14 @@ mod tests {
         ];
         let _ = offsets(&inputs);
     }
+}
+
+/// Returns `true` if a root SRV slot in `ROOT_CBV_SPACE` belongs to the
+/// emulator itself and must remain an inline Root Descriptor (2 DWORDs)
+/// rather than a bounded 1-view descriptor table.
+pub fn is_ours_root_srv(slot: u8) -> bool {
+    slot == victory_shader::emit::SLOT_STRIDES
+        || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+        || slot == victory_shader::emit::SLOT_MEMORY
+        || slot == victory_shader::emit::SLOT_TLAS
 }

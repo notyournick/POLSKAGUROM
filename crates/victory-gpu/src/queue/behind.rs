@@ -107,6 +107,8 @@ struct State<W> {
     /// Presents and submissions in the line or being done.
     presents: usize,
     runs: usize,
+    /// Threads currently waiting on `moved`.
+    moved_waiters: usize,
 }
 
 /// See the module's text.
@@ -129,6 +131,7 @@ impl<W: Work> Lane<W> {
                 served: 0,
                 presents: 0,
                 runs: 0,
+                moved_waiters: 0,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -197,26 +200,32 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         let ticket = state.asked;
         self.work.notify_one();
+        state.moved_waiters += 1;
         while state.served < ticket {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.moved_waiters -= 1;
     }
 
     /// Waits until at most `most` presents are in the line.
     pub(super) fn wait_presents(&self, most: usize) {
         let mut state = self.lock();
+        state.moved_waiters += 1;
         while state.presents > most {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.moved_waiters -= 1;
     }
 
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
         let mut state = self.lock();
+        state.moved_waiters += 1;
         while state.runs > most && state.served < state.asked {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.moved_waiters -= 1;
     }
 
     /// Looks at the line for as long as the process runs.
@@ -243,14 +252,18 @@ impl<W: Work> Lane<W> {
             self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
+            let should_notify = state.moved_waiters > 0;
             drop(state);
-            self.moved.notify_all();
+            if should_notify {
+                self.moved.notify_all();
+            }
         }
     }
 
     /// Does what is free to run of the entries before number `limit`.
     pub(super) fn look(&self, limit: u64) {
-        while self.step(limit) {}
+        let mut heads = Vec::new();
+        while self.step(limit, &mut heads) {}
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -266,9 +279,9 @@ impl<W: Work> Lane<W> {
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64) -> bool {
+    fn step(&self, limit: u64, heads: &mut Vec<(u64, usize, Option<W::Ask>, bool)>) -> bool {
         // Each queue's first entry, oldest first.
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+        heads.clear();
         // Whether one of them stands for others not known yet.
         let mut folded = false;
         {

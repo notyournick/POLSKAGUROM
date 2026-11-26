@@ -85,8 +85,19 @@ pub(crate) fn probe_level() -> u8 {
 /// kind was seen; [`title_memory_freeing`] is there for the runtime to
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if std::env::var("VICTORY_INPLACE")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0"
+        })
+    {
+        WARNED.get_or_init(|| {
+            tracing::warn!("VICTORY_INPLACE is disabled on this target (causes TDR/FPS regression); ignoring flag — use VICTORY_INPLACE_PROBE=1 for diagnostics only");
+        });
+    }
+    0
 }
 
 /// The most title memory in place at once, in bytes
@@ -133,7 +144,9 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
+#[allow(dead_code, unused_variables, unreachable_code)]
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    return None;
     if level() < if window { 1 } else { 2 } {
         return None;
     }

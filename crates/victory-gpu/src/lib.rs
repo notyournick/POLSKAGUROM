@@ -16,7 +16,13 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
-mod ambient;
+pub mod ambient;
+#[cfg(windows)]
+pub mod dxr;
+#[cfg(windows)]
+pub mod mapped_owners;
+#[cfg(windows)]
+pub mod memory_topology;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -33,6 +39,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(windows)]
+pub mod external;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -117,3 +125,8 @@ pub use watch::{
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
+
+#[cfg(test)]
+mod faza1_tests;
+#[cfg(test)]
+mod faza2_tests;

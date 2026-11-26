@@ -17,12 +17,81 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum BufferTier {
+    Tier1GpuPrivate = 1,
+    Tier2Upload = 2,
+    Tier3Coherent = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeTag {
+    Generic,
+    BvhArena,
+    BvhScratch,
+    ReadbackRequired,
+}
+
+static NON_UMA_RANGES: Mutex<Vec<(u64, u64, BufferTier, RangeTag)>> = Mutex::new(Vec::new());
+
+pub(crate) fn register_non_uma_range(start: u64, len: u64, tier: BufferTier, tag: RangeTag) {
+    if len == 0 {
+        return;
+    }
+    let mut ranges = NON_UMA_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.retain(|r| r.0 != start);
+    ranges.push((start, len, tier, tag));
+}
+
+pub(crate) fn unregister_non_uma_range(start: u64) {
+    let mut ranges = NON_UMA_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.retain(|r| r.0 != start);
+}
+
+#[allow(dead_code)]
+pub(crate) fn clear_non_uma_ranges() {
+    let mut ranges = NON_UMA_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.clear();
+}
+
+pub(crate) fn classify_non_uma_range(start: u64, len: u64, has_gpu_writes: bool) -> BufferTier {
+    if len == 0 {
+        return if has_gpu_writes {
+            BufferTier::Tier3Coherent
+        } else {
+            BufferTier::Tier2Upload
+        };
+    }
+    let a_end = start.saturating_add(len);
+    let ranges = NON_UMA_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut has_tier1 = false;
+    for &(b, b_len, tier, tag) in ranges.iter() {
+        let b_end = b.saturating_add(b_len);
+        if start < b_end && b < a_end {
+            if tag == RangeTag::ReadbackRequired || tier == BufferTier::Tier3Coherent {
+                return BufferTier::Tier3Coherent;
+            }
+            if tier == BufferTier::Tier1GpuPrivate {
+                has_tier1 = true;
+            }
+        }
+    }
+    if has_tier1 {
+        BufferTier::Tier1GpuPrivate
+    } else if has_gpu_writes {
+        BufferTier::Tier3Coherent
+    } else {
+        BufferTier::Tier2Upload
+    }
+}
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -96,6 +165,8 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Non-UMA 3-tier classification for this buffer.
+    tier: AtomicU8,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -172,11 +243,11 @@ pub(crate) fn cards() -> bool {
 /// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
 ///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
+///   ~13.5–15.2 GiB): `(4, 1024)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
 ///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
 ///   still leave headroom for textures and render targets.
-fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
+pub(crate) fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     let Some(budget_bytes) = local_vram_budget else {
         return (16, 512);
     };
@@ -186,7 +257,7 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     if budget_mb <= TWELVE_GIB_MB {
         (16, 512)
     } else if budget_mb < TWENTY_GIB_MB {
-        (4, 2048)
+        (4, 1024)
     } else {
         (1, (budget_mb / 4).min(8192))
     }
@@ -629,7 +700,18 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let is_tier2_upload_only = shadow.tier() == BufferTier::Tier2Upload
+                    && c.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+                let ranges = if is_tier2_upload_only {
+                    let gap = upload_gap();
+                    if gap > 0 {
+                        coalesce_upload_ranges(std::mem::take(&mut *dirty), gap)
+                    } else {
+                        joined(std::mem::take(&mut *dirty))
+                    }
+                } else {
+                    joined(std::mem::take(&mut *dirty))
+                };
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -758,6 +840,30 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out
 }
 
+pub(crate) fn parse_upload_gap(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(256, |n| n.min(4096))
+}
+
+pub(crate) fn coalesce_upload_ranges(mut ranges: Vec<(usize, usize)>, max_gap: usize) -> Vec<(usize, usize)> {
+    ranges.retain(|&(from, to)| from < to);
+    ranges.sort();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match out.last_mut() {
+            Some(last) if from <= last.1.saturating_add(max_gap) => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+fn upload_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| parse_upload_gap(std::env::var("VICTORY_UPLOAD_GAP").ok().as_deref()))
+}
+
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
 /// or touch as one, in order: every piece of `runs` is in the result once
 /// and no other piece is. Ranges sent up lie close together (514 a frame
@@ -817,6 +923,31 @@ fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, u
 fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     let (lo, hi) = piece_at(start, size, piece);
     (lo & !15, hi.next_multiple_of(16))
+}
+
+pub(crate) fn parse_take_parallel_kb(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(256, |n| n.clamp(64, 4096))
+}
+
+pub(crate) fn parse_take_part_kb(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(64, |n| n.clamp(16, 512))
+}
+
+pub(crate) fn merge_dirty_runs_local(local: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    if let Some(last) = local.last_mut() {
+        if from <= last.1 && to >= last.0 {
+            *last = (last.0.min(from), last.1.max(to));
+            return;
+        }
+    }
+    local.push((from, to));
 }
 
 #[cfg(test)]
@@ -1291,28 +1422,47 @@ fn pooled(n: usize) -> Vec<u8> {
 /// [`Shadow::writing`]), and the page faults of filling it.
 fn snapshots_kept() -> usize {
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
+    *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
-fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
+/// Trims `pool` in place to at most `max_count` buffers, always keeping the
+/// single largest buffer and keeping subsequent buffers while their combined
+/// capacity stays within `rest_budget_bytes`. Returns the evicted buffers.
+pub(crate) fn trim_snapshot_pool(
+    pool: &mut Vec<Vec<u8>>,
+    max_count: usize,
+    rest_budget_bytes: usize,
+) -> Vec<Vec<u8>> {
+    if max_count == 0 {
+        return std::mem::take(pool);
+    }
+    if pool.is_empty() {
+        return Vec::new();
+    }
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+    let mut kept = 1usize;
+    let mut rest_total = 0usize;
+    for (_, v) in pool.iter().enumerate().skip(1) {
+        rest_total = rest_total.saturating_add(v.capacity());
+        if kept >= max_count || rest_total > rest_budget_bytes {
             break;
         }
         kept += 1;
     }
+    pool.split_off(kept)
+}
+
+/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
+/// the largest, and of those the largest one and the next ones up to `REST_KEPT`
+/// bytes in all.
+fn give_back(v: Vec<u8>) {
+    const REST_KEPT: usize = 256 << 20;
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(v);
+        trim_snapshot_pool(&mut pool, snapshots_kept(), REST_KEPT)
+    };
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
     drop(gone);
 }
 
@@ -1488,9 +1638,18 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS`, clamped `2..=24`).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or_else(
+                || std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6),
+                |n| n.clamp(2, 24),
+            )
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1540,18 +1699,22 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let remaining = Arc::new((
+        std::sync::atomic::AtomicUsize::new(jobs.len()),
+        Mutex::new(false),
+        std::sync::Condvar::new(),
+    ));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
+            let remaining = remaining.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if remaining.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let mut done = remaining.1.lock().unwrap_or_else(|e| e.into_inner());
+                    *done = true;
+                    remaining.2.notify_one();
                 }
             }));
         }
@@ -1567,10 +1730,12 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    spin(|| remaining.0.load(Ordering::Acquire) == 0);
+    if remaining.0.load(Ordering::Acquire) > 0 {
+        let mut done = remaining.1.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = remaining.2.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -2993,8 +3158,26 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             mapped: false,
+            tier: AtomicU8::new(classify_non_uma_range(start, len, false) as u8),
             place: None,
         }
+    }
+
+    pub(crate) fn tier(&self) -> BufferTier {
+        match self.tier.load(Ordering::Relaxed) {
+            1 => BufferTier::Tier1GpuPrivate,
+            2 => BufferTier::Tier2Upload,
+            _ => BufferTier::Tier3Coherent,
+        }
+    }
+
+    pub(crate) fn set_tier(&self, tier: BufferTier) {
+        self.tier.store(tier as u8, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn skips_readback(&self) -> bool {
+        matches!(self.tier(), BufferTier::Tier1GpuPrivate | BufferTier::Tier2Upload)
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -3037,6 +3220,14 @@ impl Shadow {
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
+            return;
+        }
+        if self.tier() == BufferTier::Tier1GpuPrivate {
+            return;
+        }
+        let resolved = classify_non_uma_range(self.start, self.len, true);
+        self.set_tier(resolved);
+        if resolved == BufferTier::Tier1GpuPrivate {
             return;
         }
         let range = (address, address + len);
@@ -3084,6 +3275,10 @@ impl Shadow {
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
+        if snapshot.capacity() < total {
+            let add = total - snapshot.len();
+            snapshot.reserve_exact(add);
+        }
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a
@@ -3911,21 +4106,28 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        static LONG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static PART: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let long = *LONG.get_or_init(|| {
+            parse_take_parallel_kb(std::env::var("VICTORY_TAKE_PARALLEL_KB").ok().as_deref()) << 10
+        });
+        let part = *PART.get_or_init(|| {
+            let p = parse_take_part_kb(std::env::var("VICTORY_TAKE_PART_KB").ok().as_deref()) << 10;
+            (p / PAGE).max(1) * PAGE
+        });
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < long || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+        let mut parts = Vec::with_capacity(bytes / part + runs.len());
         for (from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
+                let next = ((at / PAGE) * PAGE + part).min(to);
                 parts.push((at, next, known));
                 at = next;
             }
@@ -3987,6 +4189,7 @@ impl Shadow {
             }
         }
         TITLE.with_borrow_mut(|title| {
+            let mut local_dirty: Vec<(usize, usize)> = Vec::new();
             for (from, to, noted) in runs {
                 if !noted {
                     self.copy(from, to);
@@ -4009,10 +4212,13 @@ impl Shadow {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
                         self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        merge_dirty_runs_local(&mut local_dirty, at - start, next - start);
                     }
                     at = next;
                 }
+            }
+            if !local_dirty.is_empty() {
+                self.card_changed_runs(local_dirty.into_iter());
             }
         });
         to - from
@@ -4035,6 +4241,7 @@ impl Shadow {
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
+            let mut local_dirty: Vec<(usize, usize)> = Vec::new();
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
@@ -4051,8 +4258,8 @@ impl Shadow {
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
+                    merge_dirty_runs_local(&mut local_dirty, at - start + a, at - start + a + len);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
@@ -4063,6 +4270,9 @@ impl Shadow {
                 SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
                 SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
+            }
+            if !local_dirty.is_empty() {
+                self.card_changed_runs(local_dirty.into_iter());
             }
         });
         to - from
@@ -4454,7 +4664,7 @@ impl Shadow {
 
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+        joined(std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap()))
     }
 }
 
@@ -5186,6 +5396,18 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// What shaders write there by address is not brought back, so the copy is
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
+pub(crate) fn parse_memory_card_mb(env_val: Option<&str>, local_vram_budget: Option<u64>) -> u64 {
+    const GIB: u64 = 1 << 30;
+    if let Some(mb) = env_val.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return mb.min(16384);
+    }
+    if local_vram_budget.is_some_and(|b| b <= 17 * GIB) {
+        2048
+    } else {
+        4096
+    }
+}
+
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
@@ -5196,11 +5418,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static USED: AtomicU64 = AtomicU64::new(0);
+    let local_budget = host.video_memory().map(|[budget, ..]| budget);
     let most = *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        parse_memory_card_mb(std::env::var("VICTORY_MEMORY_CARD_MB").ok().as_deref(), local_budget) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 82);
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
@@ -5441,10 +5663,10 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
+        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 1024));
+        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 1024));
+        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 1024));
+        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 1024));
 
         // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
         assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));

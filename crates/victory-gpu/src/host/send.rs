@@ -118,9 +118,18 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
+pub(crate) fn parse_send_own_mb(env_val: Option<&str>, on_card: bool) -> u64 {
+    env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(256, |mb| if on_card { mb.clamp(64, 512) } else { mb.clamp(64, 768) })
+}
+
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    static KEPT: OnceLock<u64> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        parse_send_own_mb(std::env::var("VICTORY_SEND_OWN_MB").ok().as_deref(), on_card()) << 20
+    })
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -192,24 +201,32 @@ const RUNS_AT_A_TIME: usize = 4096;
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
+    let mut total_words = 0usize;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+        let mut words = 0usize;
+        for &(a, b) in ranges {
+            if short(&(a, b)) {
+                words += (b - a) / 4;
+            } else {
+                runs.push((a, at, b - a));
+                at += ((b - a) as u64).next_multiple_of(16);
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        total_words += words;
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
         return None;
+    }
+    if total_words > 0 {
+        pass(host)?;
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();

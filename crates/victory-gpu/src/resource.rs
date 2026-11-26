@@ -1385,6 +1385,12 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether `this` is a live title texture.
+#[cfg(windows)]
+pub(crate) fn is_texture(this: This) -> bool {
+    !this.is_null() && textures().contains(&(this as usize))
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -1721,15 +1727,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
+/// Parses `VICTORY_CARD_ROOM_FOR_TARGETS_MB` into MiB, defaulting to `3072` MiB
+/// and capping at `8192` MiB.
+pub(crate) fn parse_targets_room_mb(env_val: Option<&str>) -> u64 {
+    env_val.and_then(|v| v.trim().parse::<u64>().ok()).map_or(3072, |mb| mb.min(8192))
+}
+
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+        parse_targets_room_mb(std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB").ok().as_deref()) << 20
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
@@ -1761,14 +1770,17 @@ pub(crate) fn room_lately() -> bool {
 /// textures wait (runs 170-174); the card copies of title buffers from
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
+pub(crate) fn parse_room_percent(env_val: Option<&str>) -> u64 {
+    env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(78, |percent| percent.clamp(50, 97))
+}
+
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+        parse_room_percent(std::env::var("VICTORY_TEXTURE_ROOM_PERCENT").ok().as_deref())
     })
 }
 
@@ -2070,7 +2082,7 @@ pub(crate) fn let_go_idle() {
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if whole || idle_ms < 30_000 {
         usize::MAX
     } else {
         PART

@@ -393,7 +393,17 @@ impl Memory {
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(shadow) = crate::shadow::by_address(at as u64, ARENA) else {
+            return false;
+        };
+        shadow.set_tier(crate::shadow::BufferTier::Tier1GpuPrivate);
+        crate::shadow::register_non_uma_range(
+            at as u64,
+            ARENA,
+            crate::shadow::BufferTier::Tier1GpuPrivate,
+            crate::shadow::RangeTag::BvhArena,
+        );
+        let Some(n) = self.number(shadow) else {
             return false;
         };
         self.arenas.push((n, at));
@@ -725,6 +735,12 @@ impl Memory {
     /// A small title buffer whose results come back, if its pages are
     /// windows of title memory itself (or a copy of the buffer's own).
     fn small(&mut self, list: &HostList, start: u64, len: u64) {
+        crate::shadow::register_non_uma_range(
+            start,
+            len,
+            crate::shadow::BufferTier::Tier3Coherent,
+            crate::shadow::RangeTag::ReadbackRequired,
+        );
         let mut at = start;
         while at < start + len {
             let page = at / PAGE;
@@ -1270,6 +1286,94 @@ mod dump {
             }
             self.dump.due = Some((self.frame + 12, copies));
         }
+    }
+}
+
+/// Non-blocking DXR 1.1 BVH capture hook invoked before compute dispatches when
+/// `VICTORY_DXR_HW=1`.
+pub(crate) fn dxr_on_dispatch(
+    host: &crate::host::Host,
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    addresses: &[u64],
+    is_builder: bool,
+    uses_bvh: bool,
+    frame_index: u64,
+) {
+    const MAX_DXR_CANDIDATE_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_DXR_CANDIDATES_PER_DISPATCH: usize = 8;
+    static LAST_DXR_HOUSEKEEPING_FRAME: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    let Some(dxr) = host.dxr() else {
+        return;
+    };
+    if !is_builder && !uses_bvh {
+        return;
+    }
+    let Ok(mut engine) = dxr.try_lock() else {
+        return;
+    };
+
+    let mut seen = [0u64; MAX_DXR_CANDIDATES_PER_DISPATCH];
+    let mut inspected = 0usize;
+    let mut hdr = [0u8; 64];
+
+    for &addr in addresses {
+        if inspected >= MAX_DXR_CANDIDATES_PER_DISPATCH {
+            break;
+        }
+        if addr == 0 || (addr & 63) != 0 || seen[..inspected].contains(&addr) {
+            continue;
+        }
+        seen[inspected] = addr;
+        inspected += 1;
+
+        let ptr = addr as usize as *const u8;
+        if !crate::texture::committed(ptr, 64) {
+            continue;
+        }
+        crate::host::copy_mapped(hdr.as_mut_ptr(), ptr, 64, false);
+        let Ok(parsed) = crate::dxr::rdna_bvh::RdnaBvhHeader::parse(&hdr) else {
+            continue;
+        };
+        if parsed.is_packed() {
+            continue;
+        }
+        let Ok(total_bytes) = parsed.total_bytes() else {
+            continue;
+        };
+        if total_bytes < 64 || total_bytes > MAX_DXR_CANDIDATE_BYTES {
+            continue;
+        }
+
+        if parsed.is_bottom_level() {
+            if engine.lookup_blas(addr).is_some() {
+                continue;
+            }
+            if !crate::texture::committed(ptr, total_bytes) {
+                continue;
+            }
+            let mut buf = vec![0u8; total_bytes];
+            crate::host::copy_mapped(buf.as_mut_ptr(), ptr, total_bytes, false);
+            let _ = engine.ingest_rdna_blas(list, addr, &buf, false, frame_index);
+        } else {
+            if engine.stats().blas_count == 0 {
+                continue;
+            }
+            if !crate::texture::committed(ptr, total_bytes) {
+                continue;
+            }
+            let mut buf = vec![0u8; total_bytes];
+            crate::host::copy_mapped(buf.as_mut_ptr(), ptr, total_bytes, false);
+            let _ = engine.ingest_rdna_tlas(list, &buf, true);
+        }
+    }
+
+    let last = LAST_DXR_HOUSEKEEPING_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    if frame_index.saturating_sub(last) >= 300 {
+        LAST_DXR_HOUSEKEEPING_FRAME.store(frame_index, std::sync::atomic::Ordering::Relaxed);
+        engine.trim_unused(frame_index, 600);
+        tracing::info!("{}", engine.format_stats_line());
     }
 }
 

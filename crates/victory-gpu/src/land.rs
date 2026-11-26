@@ -47,13 +47,26 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Parses `VICTORY_LAND_THREADS` with fallback to `(avail / 4).clamp(1, 4)`.
+pub(crate) fn parse_land_threads(env_val: Option<&str>, avail: usize) -> usize {
+    env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or_else(|| (avail / 4).clamp(1, 4), |n| n.clamp(1, 16))
+}
+
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
-        let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        let asked = std::env::var("VICTORY_LAND_THREADS").ok();
+        let avail = std::thread::available_parallelism().map_or(8, |n| n.get());
+        parse_land_threads(asked.as_deref(), avail)
     })
+}
+
+#[allow(dead_code)]
+pub(crate) fn thread_count() -> usize {
+    threads()
 }
 
 /// Whether views of the title's pages are written through one of ours.
@@ -62,11 +75,16 @@ fn beside_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
 }
 
+/// Parses `VICTORY_LAND_SKIP` with default `true` (returns `false` only for `"0"`).
+pub(crate) fn parse_land_skip(env_val: Option<&str>) -> bool {
+    env_val.map(str::trim) != Some("0")
+}
+
 /// Whether pieces an earlier fetch holds as they are now are left out
-/// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
+/// ([`Had`]; `VICTORY_LAND_SKIP=1`, on by default: counted either way).
 pub(crate) fn skip_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| parse_land_skip(std::env::var("VICTORY_LAND_SKIP").ok().as_deref()))
 }
 
 /// Since the last frame-rate line; microseconds first.
@@ -394,7 +412,7 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
 /// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
 /// about [`JOB`] bytes that end where a block ends.
 pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
-    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity((pieces.len() / 4).max(1));
     let (mut from, mut bytes) = (0, 0);
     for (i, &(at, len)) in pieces.iter().enumerate() {
         let new_block = i == 0 || pieces[i - 1].0 / BLOCK != at / BLOCK;

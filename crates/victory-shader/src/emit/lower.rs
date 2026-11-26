@@ -7086,9 +7086,15 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.i32(0xFFFF);
                 self.s.m.bin(c, Bin::And, x, m)
             } else {
-                let (f, i32t) = (self.as_float(x), self.s.t.i32);
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                let f = self.as_float(x);
+                let h = if f16_nearest_on() {
+                    self.f16_nearest(f)
+                } else {
+                    self.s
+                        .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f])
+                };
+                let m = self.s.m.i32(0xFFFF);
+                self.s.m.bin(c, Bin::And, h, m)
             });
         }
         let mut out = Vec::new();
@@ -8482,6 +8488,8 @@ impl<'a> Lower<'a> {
                         } else {
                             x
                         };
+                        let m = self.s.m.i32(0xFFFF);
+                        let h = self.s.m.bin(c, Bin::And, h, m);
                         self.s
                             .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
                     } else {
@@ -8501,6 +8509,14 @@ impl<'a> Lower<'a> {
                 if name == "v_fma_mix_f32" {
                     return float(self, r);
                 }
+                match v.omod {
+                    0 => {}
+                    k => {
+                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
+                        let k = self.s.m.f32(factor.to_bits());
+                        r = self.s.m.bin(c, Bin::Mul, r, k);
+                    }
+                }
                 if v.clamp {
                     r = self.unary(7, r);
                 }
@@ -8512,14 +8528,28 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
-                let h = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
-                let (keep, h) = if name == "v_fma_mixhi_f16" {
-                    let k16 = self.s.m.i32(16);
-                    (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
+                let h = if f16_nearest_on() {
+                    self.f16_nearest(r)
                 } else {
-                    (0xFFFF_0000, h)
+                    self.s
+                        .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r])
+                };
+                let m = self.s.m.i32(0xFFFF);
+                let h = self.s.m.bin(c, Bin::And, h, m);
+                let lane = if name == "v_fma_mixhi_f16" {
+                    super::halves::HalfLane::High
+                } else {
+                    super::halves::HalfLane::Low
+                };
+                let (keep, shift) = super::halves::pack_half_masks(super::halves::HalfDstPlan {
+                    lane,
+                    preserve_other: true,
+                });
+                let h = if shift != 0 {
+                    let k = self.s.m.i32(shift);
+                    self.s.m.bin(c, Bin::Shl, h, k)
+                } else {
+                    h
                 };
                 let keep = self.s.m.i32(keep);
                 let old = self.s.m.bin(c, Bin::And, old, keep);
@@ -8534,18 +8564,6 @@ impl<'a> Lower<'a> {
                 let sh = self.s.m.i32(16);
                 let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
-                int(self, r)
-            }
-            "v_cvt_f16_f32" if v.opsel == 0 => {
-                // Rounded to nearest even (the MODE default) into the low half.
-                let a = f(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("a 16-bit result outside a VGPR");
-                };
-                let r = self.low_half(inst, reg, r);
                 int(self, r)
             }
             "v_pack_b32_f16" => {
@@ -8572,13 +8590,6 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
                 let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
                 int(self, r)
-            }
-            "v_cvt_f32_f16" if v.opsel == 0 => {
-                let a = s(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
-                float(self, r)
             }
             "v_cndmask_b32" => {
                 let mask = match v.src.get(2) {
@@ -9162,15 +9173,11 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let op = *v.src.get(k).ok_or("a missing operand")?;
-        let mut high = v.opsel >> k & 1 != 0;
-        if let Some(sd) = v.sdwa {
-            match sd.src_sel.get(k).copied().unwrap_or(6) {
-                4 => {}
-                5 => high = true,
-                6 => {}
-                _ => return Err("a byte select on a 16-bit operation"),
-            }
-        }
+        let sdwa_src = v.sdwa.map(|sd| sd.src_sel.get(k).copied().unwrap_or(6));
+        let high = matches!(
+            super::halves::resolve_src_half(v.opsel, k, sdwa_src)?,
+            super::halves::HalfLane::High
+        );
         let x = match self.src0 {
             Some(x) if k == 0 => x,
             _ => self.f16_operand(inst, &op)?,
@@ -9216,35 +9223,27 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a 16-bit result outside a VGPR");
         };
-        let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
-        let mut keep = true;
-        if let Some(sd) = v.sdwa {
-            match (sd.dst_sel, sd.dst_unused) {
-                (4, 2) => {}
-                (5, 2) => high = true,
-                (4 | 6, _) => keep = false,
-                (5, _) => (high, keep) = (true, false),
-                _ => return Err("an SDWA destination of a 16-bit operation"),
-            }
-        }
+        let plan = super::halves::resolve_dst_half(
+            v.opsel,
+            v.sdwa.map(|sd| (sd.dst_sel, sd.dst_unused)),
+        )?;
         let c = self.cur;
         let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) if keep => o,
+            Some(Ok(o)) if plan.preserve_other => o,
             _ => self.s.m.i32(0),
         };
-        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+        let (keep_mask, shift) = super::halves::pack_half_masks(plan);
+        let low = self.s.m.i32(0xFFFF);
         let x = self.s.m.bin(c, Bin::And, x, low);
-        let r = if high {
-            let o = self.s.m.bin(c, Bin::And, old, low);
-            let x = self.s.m.bin(c, Bin::Shl, x, k16);
-            self.s.m.bin(c, Bin::Or, o, x)
+        let x = if shift != 0 {
+            let k = self.s.m.i32(shift);
+            self.s.m.bin(c, Bin::Shl, x, k)
         } else {
-            let keep = self.s.m.i32(0xFFFF_0000);
-            let o = self.s.m.bin(c, Bin::And, old, keep);
-            self.s.m.bin(c, Bin::Or, o, x)
+            x
         };
+        let keep = self.s.m.i32(keep_mask);
+        let o = self.s.m.bin(c, Bin::And, old, keep);
+        let r = self.s.m.bin(c, Bin::Or, o, x);
         self.write_placed(inst, Reg::V(reg), r, guard);
         Ok(())
     }
@@ -9329,7 +9328,18 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         if name == "v_cvt_f32_f16" {
-            let f = self.half_fsrc(inst, 0)?;
+            let mut f = self.half_fsrc(inst, 0)?;
+            match v.omod {
+                0 => {}
+                k => {
+                    let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
+                    let k = self.s.m.f32(factor.to_bits());
+                    f = self.s.m.bin(c, Bin::Mul, f, k);
+                }
+            }
+            if v.clamp {
+                f = self.unary(7, f);
+            }
             return self.write_f(inst, f, guard);
         }
         let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {

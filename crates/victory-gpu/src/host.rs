@@ -61,6 +61,7 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    dxr: OnceLock<Option<Mutex<crate::dxr::accel::DxrHostEngine>>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -150,19 +151,25 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
-    const KEPT_MS: u64 = 600_000;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const KEPT_MS: u64 = 30_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    let cap_16g = budget <= 17 * GIB;
+    let target = if cap_16g { share(72).min(11_000 * MIB) } else { share(72) };
+    let enter = if cap_16g { share(76).min(11_800 * MIB) } else { share(76) };
+    let high = if cap_16g { share(84).min(12_400 * MIB) } else { share(84) };
+    if used < enter {
         (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
-        (IDLE_MS, used - share(85))
+    } else if used < high {
+        (IDLE_MS, used.saturating_sub(target))
     } else {
-        (SHORT_MS, used - share(85))
+        (SHORT_MS, used.saturating_sub(target))
     }
 }
 
@@ -181,8 +188,8 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
 }
 
 fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
-    const KEPT_MS: u64 = 600_000;
-    const LONG_MS: u64 = 30_000;
+    const KEPT_MS: u64 = 60_000;
+    const LONG_MS: u64 = 15_000;
     const NORMAL_MS: u64 = 5_000;
     const MODERATE_MS: u64 = 2_500;
     const HIGH_MS: u64 = 1_000;
@@ -193,13 +200,13 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
+    if used_pct >= 80 {
         HIGH_MS
-    } else if used_pct >= 75 {
+    } else if used_pct >= 72 {
         MODERATE_MS
     } else if !keep {
         NORMAL_MS
-    } else if used_pct >= 68 {
+    } else if used_pct >= 62 {
         LONG_MS
     } else {
         KEPT_MS
@@ -244,7 +251,39 @@ unsafe impl Send for Aside {}
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+static MAPPED_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn parse_wait_resident_batch(env_val: Option<&str>) -> bool {
+    env_val.map_or(true, |v| v.trim() != "0")
+}
+
+fn wait_resident_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("VICTORY_WAIT_RESIDENT").ok();
+        parse_wait_resident_batch(val.as_deref())
+    })
+}
+
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    if !wait_resident() {
+        return Ok(());
+    }
+    if wait_resident_batch() {
+        MAPPED_PENDING.store(true, Ordering::Release);
+        return Ok(());
+    }
+    mapped_now(device)
+}
+
+pub(crate) fn flush_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    if MAPPED_PENDING.swap(false, Ordering::AcqRel) {
+        mapped_now(device)?;
+    }
+    Ok(())
+}
+
+fn mapped_now(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
@@ -381,19 +420,19 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const KEPT_MS: u64 = 300_000;
+    const KEPT_MS: u64 = 30_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
         return KEPT_MS;
     }
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    const NORMAL_MS: u64 = 8_000;
+    const MODERATE_MS: u64 = 4_000;
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
         return NORMAL_MS;
     };
-    if avail < 2 * GIB {
+    if avail < 4 * GIB {
         HIGH_MS
-    } else if avail < 4 * GIB {
+    } else if avail < 6 * GIB {
         MODERATE_MS
     } else {
         NORMAL_MS
@@ -441,6 +480,9 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    if let Some(h) = host() {
+        crate::residency::vram_tick(&h.device, h.video_memory(), now);
+    }
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
@@ -502,6 +544,24 @@ fn bury_lag() -> u64 {
     })
 }
 
+pub(crate) fn parse_merge_card_before(env_val: Option<&str>) -> bool {
+    !matches!(env_val.map(str::trim), Some("0"))
+}
+
+pub(crate) fn parse_async_bury(env_val: Option<&str>) -> bool {
+    !matches!(env_val.map(str::trim), Some("0"))
+}
+
+fn merge_card_before() -> bool {
+    static MERGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MERGE.get_or_init(|| parse_merge_card_before(std::env::var("VICTORY_MERGE_CARD_BEFORE").ok().as_deref()))
+}
+
+fn async_bury() -> bool {
+    static ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASYNC.get_or_init(|| parse_async_bury(std::env::var("VICTORY_ASYNC_BURY").ok().as_deref()))
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
@@ -515,6 +575,27 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
+    if async_bury() {
+        static TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = std::sync::OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+            std::thread::Builder::new()
+                .name("victory-bury".into())
+                .spawn(move || {
+                    for batch in rx {
+                        drop(batch);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let Some(tx) = tx {
+            if let Err(err) = tx.send(done) {
+                drop(err.0);
+            }
+            return;
+        }
+    }
     drop(done);
 }
 
@@ -966,6 +1047,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        crate::memory_topology::detect_and_store(&device, adapter.as_ref());
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -984,6 +1066,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            dxr: OnceLock::new(),
         })
     }
 }
@@ -994,6 +1077,32 @@ impl Host {
         let adapter = self.adapter.as_ref();
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+
+    pub(crate) fn dxr(&self) -> Option<&Mutex<crate::dxr::accel::DxrHostEngine>> {
+        self.dxr
+            .get_or_init(|| {
+                let cfg = crate::dxr::DxrConfig::from_env();
+                if !cfg.enabled {
+                    return None;
+                }
+                let gpu_upload = crate::memory_topology::supports_gpu_upload_heap();
+                match crate::dxr::accel::DxrHostEngine::new(&self.device, cfg, gpu_upload) {
+                    Ok(engine) => {
+                        tracing::info!(
+                            vram_budget_mb = cfg.vram_budget_bytes >> 20,
+                            rebar = engine.rebar_staging_active(),
+                            "DXR 1.1 hardware engine initialized"
+                        );
+                        Some(Mutex::new(engine))
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "DXR 1.1 hardware engine unavailable; falling back");
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 }
 
@@ -1949,6 +2058,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 Some(chunk) => {
                     ALIVE[1].fetch_sub(1, Ordering::Relaxed);
                     ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                    crate::mapped_owners::record_free(crate::mapped_owners::OwnerKind::UploadBuffer, size);
                     freed.push(chunk);
                 }
             }
@@ -1958,23 +2068,77 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+fn upload_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_none_or(|v| v != "0"))
+}
+
+const UPLOAD_SPARE_MOST: u64 = 64 << 20;
+static UPLOAD_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+fn give_upload_chunks(chunks: Vec<(Chunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    let limit = if crate::residency::limited_host_ram() {
+        16 << 20
+    } else {
+        UPLOAD_SPARE_MOST
+    };
+    {
+        let mut spare = UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in chunks {
+            let back = if upload_pool() {
+                spare.give(chunk, size, limit)
+            } else {
+                Some(chunk)
+            };
+            if let Some(chunk) = back {
+                crate::mapped_owners::record_free(crate::mapped_owners::OwnerKind::UploadBuffer, size);
+                freed.push(chunk);
+            }
+        }
+    }
+    drop(freed);
+}
+
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            Vec::new()
+        } else {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        }
+    };
+    if !freed.is_empty() {
+        let count = freed.len() as u64;
+        let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+        for (_, size) in &freed {
+            crate::mapped_owners::record_free(crate::mapped_owners::OwnerKind::UploadBuffer, *size);
+        }
+        drop(freed);
+    }
+
+    let upload_freed: Vec<(Chunk, u64)> = {
+        let mut spare = UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
             return;
         }
         spare.bytes = 0;
         std::mem::take(&mut spare.kept)
     };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    for (_, size) in &upload_freed {
+        crate::mapped_owners::record_free(crate::mapped_owners::OwnerKind::UploadBuffer, *size);
+    }
+    drop(upload_freed);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -2197,6 +2361,8 @@ impl CardPlan {
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     ranges: Vec<CardRange>,
+    /// The sync/hash list, run before the submission's lists when merged.
+    before: Option<ID3D12CommandList>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
     /// The copies whose card side was brought up to date, alive until the
@@ -2250,9 +2416,11 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    uploads: Vec<ID3D12Resource>,
+    uploads: Vec<(ID3D12Resource, u64)>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
+    /// Pooled small upload chunks returned to [`UPLOAD_SPARE`] on drop.
+    pooled_uploads: Vec<(Chunk, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2303,7 +2471,7 @@ impl Deferred {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
-        self.uploads.push(buffer);
+        self.uploads.push((buffer, size));
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -2318,8 +2486,13 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        give_upload_chunks(std::mem::take(&mut self.pooled_uploads));
+        let count = self.uploads.len() as u64;
+        ALIVE[6].fetch_sub(count, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        for (_, size) in self.uploads.drain(..) {
+            crate::mapped_owners::record_free(crate::mapped_owners::OwnerKind::UploadBuffer, size);
+        }
     }
 }
 
@@ -3685,7 +3858,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
-mod send;
+pub(crate) mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -4277,6 +4450,9 @@ impl Host {
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
+            if shadow.skips_readback() {
+                continue;
+            }
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
@@ -4288,6 +4464,7 @@ impl Host {
                 }
             }
         }
+        let mut before_list: Option<ID3D12CommandList> = None;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
@@ -4351,6 +4528,9 @@ impl Host {
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     for (shadow, ranges) in &dirty {
+                        if shadow.skips_readback() {
+                            continue;
+                        }
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
                         };
@@ -4386,7 +4566,11 @@ impl Host {
                         }
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if merge_card_before() {
+                        before_list = Some(list.cast()?);
+                    } else {
+                        self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })()
             };
@@ -4398,6 +4582,7 @@ impl Host {
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
+            before: before_list,
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
@@ -4409,6 +4594,9 @@ impl Host {
         // results go behind those of plans still in the air.
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
+            if shadow.skips_readback() {
+                continue;
+            }
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -5482,6 +5670,9 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        // Descriptors the title copied into placed heaps directly, before
+        // command lists that index those slots are submitted.
+        let heaps_synced = crate::descriptor::begin_sync_heaps();
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
@@ -5512,9 +5703,6 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
-        // Descriptors the title copied into placed heaps directly, before
-        // command lists that index those slots are submitted.
-        let heaps_synced = crate::descriptor::begin_sync_heaps();
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -5671,6 +5859,10 @@ impl Host {
         }
         let declared = declared_writes(runs);
         let card = self.card_before(&declared, &picked, flown);
+        if let Some(before) = card.as_ref().and_then(|c| c.before.clone()) {
+            lists.insert(0, Some(before));
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -5710,6 +5902,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let _ = flush_mapped(&self.device);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -5767,6 +5960,7 @@ impl Host {
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
+            let _ = flush_mapped(&self.device);
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
@@ -6945,7 +7139,35 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        if card_steps::stage() > 1 {
+            let (buffer, data) = host.shared_buffer(size)?;
+            name(&buffer, || format!("list upload {size:#x}"));
+            self.deferred().hold_upload(buffer.clone(), size);
+            return Some((buffer, data));
+        }
+        if upload_pool() && size <= SCRATCH_CHUNK {
+            let bucket = size.max(4096).next_power_of_two().min(SCRATCH_CHUNK);
+            let chunk = {
+                let mut spare = UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                spare.take(bucket)
+            };
+            let chunk = match chunk {
+                Some(c) => c,
+                None => {
+                    let (buffer, data) = host.upload_buffer(bucket)?;
+                    Chunk {
+                        buffer,
+                        data: data as usize,
+                    }
+                }
+            };
+            let buffer = chunk.buffer.clone();
+            let data = chunk.data as *mut u8;
+            name(&buffer, || format!("list upload {bucket:#x}"));
+            self.deferred().pooled_uploads.push((chunk, bucket));
+            return Some((buffer, data));
+        }
+        let (buffer, data) = host.upload_buffer(size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -8616,7 +8838,10 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                crate::mapped_owners::record_alloc(crate::mapped_owners::OwnerKind::UploadBuffer, size);
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -9504,7 +9729,10 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                crate::mapped_owners::record_alloc(crate::mapped_owners::OwnerKind::UploadBuffer, size);
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
@@ -9587,7 +9815,10 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                crate::mapped_owners::record_alloc(crate::mapped_owners::OwnerKind::GpuUploadBuffer, size);
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -9636,7 +9867,10 @@ impl Host {
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                crate::mapped_owners::record_alloc(crate::mapped_owners::OwnerKind::CardBuffer, size);
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
@@ -10625,20 +10859,20 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let vram_idle_ms = |memory| super::vram_idle_for(memory, false);
         let keeps = |memory| super::vram_idle_for(memory, true);
         let gib = 1024 * 1024 * 1024;
-        assert_eq!(keeps(Some([100, 67, 0, 0])), 600_000);
-        assert_eq!(keeps(Some([100, 68, 0, 0])), 30_000);
-        assert_eq!(keeps(Some([100, 75, 0, 0])), 2_500);
-        assert_eq!(keeps(Some([100, 85, 0, 0])), 1_000);
+        assert_eq!(keeps(Some([100, 61, 0, 0])), 60_000);
+        assert_eq!(keeps(Some([100, 62, 0, 0])), 15_000);
+        assert_eq!(keeps(Some([100, 72, 0, 0])), 2_500);
+        assert_eq!(keeps(Some([100, 80, 0, 0])), 1_000);
         assert_eq!(keeps(None), 5_000);
-        // Normal (< 75%)
+        // Normal (< 72%)
         assert_eq!(vram_idle_ms(Some([10 * gib, 0, 0, 0])), 5_000);
         assert_eq!(vram_idle_ms(Some([10 * gib, 7 * gib, 0, 0])), 5_000);
-        assert_eq!(vram_idle_ms(Some([100, 74, 0, 0])), 5_000);
-        // Moderate (75%..85%)
-        assert_eq!(vram_idle_ms(Some([100, 75, 0, 0])), 2_500);
-        assert_eq!(vram_idle_ms(Some([100, 84, 0, 0])), 2_500);
-        // High (>= 85%, including over-budget)
-        assert_eq!(vram_idle_ms(Some([100, 85, 0, 0])), 1_000);
+        assert_eq!(vram_idle_ms(Some([100, 71, 0, 0])), 5_000);
+        // Moderate (72%..80%)
+        assert_eq!(vram_idle_ms(Some([100, 72, 0, 0])), 2_500);
+        assert_eq!(vram_idle_ms(Some([100, 79, 0, 0])), 2_500);
+        // High (>= 80%, including over-budget)
+        assert_eq!(vram_idle_ms(Some([100, 80, 0, 0])), 1_000);
         assert_eq!(vram_idle_ms(Some([10 * gib, 12 * gib, 0, 0])), 1_000);
         // Missing or zero budget falls back to normal
         assert_eq!(vram_idle_ms(None), 5_000);
@@ -10649,32 +10883,32 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down to 85 %.
-        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
-        assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
+        assert_eq!(vram_keep(100 * gib, 75 * gib), (30_000, u64::MAX));
+        // Past it: the longest idle ones, enough to come down to 72 %.
+        let (ms, bytes) = vram_keep(100 * gib, 80 * gib);
+        assert_eq!((ms, bytes), (5_000, 8 * gib));
+        assert_eq!(vram_keep(100 * gib, 90 * gib), (1_500, 18 * gib));
+        assert_eq!(vram_keep(0, 7), (5_000, u64::MAX));
     }
 
     #[test]
     fn ram_idle_ms_scales_with_pressure() {
         let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
-        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
-        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
-        assert_eq!(super::ram_idle_for(None, true), 10_000);
+        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 30_000);
+        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 8_000);
+        assert_eq!(super::ram_idle_for(None, true), 8_000);
         let gib = 1024 * 1024 * 1024;
-        // Normal (>= 4 GiB)
-        assert_eq!(ram_idle_ms(Some(8 * gib)), 10_000);
-        assert_eq!(ram_idle_ms(Some(4 * gib)), 10_000);
-        // Moderate (2 GiB..4 GiB)
-        assert_eq!(ram_idle_ms(Some(4 * gib - 1)), 5_000);
-        assert_eq!(ram_idle_ms(Some(2 * gib)), 5_000);
-        // High (< 2 GiB)
-        assert_eq!(ram_idle_ms(Some(2 * gib - 1)), 2_000);
+        // Normal (>= 6 GiB)
+        assert_eq!(ram_idle_ms(Some(8 * gib)), 8_000);
+        assert_eq!(ram_idle_ms(Some(6 * gib)), 8_000);
+        // Moderate (4 GiB..6 GiB)
+        assert_eq!(ram_idle_ms(Some(6 * gib - 1)), 4_000);
+        assert_eq!(ram_idle_ms(Some(4 * gib)), 4_000);
+        // High (< 4 GiB)
+        assert_eq!(ram_idle_ms(Some(4 * gib - 1)), 2_000);
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
-        assert_eq!(ram_idle_ms(None), 10_000);
+        assert_eq!(ram_idle_ms(None), 8_000);
     }
 }
 

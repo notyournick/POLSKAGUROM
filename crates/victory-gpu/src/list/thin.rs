@@ -157,6 +157,37 @@ impl Front {
         self.closed = true;
         self.hand_over();
     }
+
+    /// Flushes all commands written so far on this thin list, waits for the
+    /// translating threads to apply them to the backing host list, and runs `f`
+    /// synchronously on that backing list (preserving exact command order).
+    pub(super) fn drain_and_with_host(
+        &mut self,
+        f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.hand_over();
+        let Some(recording) = self.recording.clone() else {
+            return false;
+        };
+        let back = {
+            let mut inner = held(&recording.inner);
+            while !inner.chunks.is_empty() || inner.scheduled {
+                inner = recording.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+            if inner.closed || inner.back == 0 {
+                return false;
+            }
+            inner.back as This
+        };
+        if super::host_list(back).is_none() {
+            return false;
+        }
+        super::with_state(back, f);
+        true
+    }
 }
 
 /// Streams' memory to use again.
@@ -235,6 +266,7 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    self.moved.notify_all();
                     return;
                 };
                 if inner.back == 0 {

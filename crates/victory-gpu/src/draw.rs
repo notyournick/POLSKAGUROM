@@ -615,6 +615,38 @@ pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
 
+pub(crate) fn parse_heap_round(env_val: Option<&str>) -> u64 {
+    env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(16, 256))
+        .unwrap_or(64)
+}
+
+fn heap_round() -> u64 {
+    static ROUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ROUND.get_or_init(|| parse_heap_round(std::env::var("VICTORY_HEAP_RESCAN_MOD").ok().as_deref()))
+}
+
+pub(crate) fn parse_heap_tex_budget(env_val: Option<&str>, baking: bool) -> usize {
+    if baking {
+        return 1 << 16;
+    }
+    env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(256, 16384))
+        .unwrap_or(2048)
+}
+
+fn heap_tex_budget(baking: bool) -> usize {
+    if baking {
+        return 1 << 16;
+    }
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        parse_heap_tex_budget(std::env::var("VICTORY_HEAP_TEX_BUDGET").ok().as_deref(), false)
+    })
+}
+
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
 /// them at every sixteenth pass, as before).
@@ -889,13 +921,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let heap_round = heap_round();
+    let all = *passes == 0 || (*passes % heap_round == 0 && !heap_spread());
     let slots = if all {
         ranges.0.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        let (part, parts) = ((*passes % heap_round) as u32, heap_round as u32);
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
@@ -1263,6 +1296,30 @@ impl State {
     /// shortcut: the render target views are made again from the handles'
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
+    /// Host work the title does not know of (a PC library recorded onto the
+    /// list) has run: it set its own heaps, root signature and pipeline.
+    pub(crate) fn after_external(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        self.host_targets = None;
+        if self.targets_set {
+            let handles = std::mem::take(&mut self.target_handles);
+            self.set_targets(list, &handles, self.depth_handle);
+        }
+        if !self.viewports.is_empty() {
+            crate::draw::viewports(list, &self.viewports);
+        }
+        if !self.scissors.is_empty() {
+            let rects = std::mem::take(&mut self.scissors);
+            self.set_scissors(list, &rects);
+        }
+    }
+
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -1762,6 +1819,22 @@ impl State {
                                 }
                             },
                             None => once!("a shader inspects table view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_TLAS {
+                        if compute
+                            && let Some(tlas_va) = crate::host::host()
+                                .and_then(|h| h.dxr())
+                                .and_then(|dxr| {
+                                    dxr.try_lock().ok().and_then(|e| e.current_tlas_gpu_va())
+                                })
+                                .filter(|&va| va != 0)
+                        {
+                            // SAFETY: an open list; `tlas_va` is a live TLAS GPU VA.
+                            unsafe {
+                                l.SetComputeRootShaderResourceView(param, tlas_va);
+                            }
                         }
                         continue;
                     }
@@ -2581,7 +2654,7 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census) = host.texture_slots_due(frame, heap_tex_budget(baking));
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -3119,6 +3192,31 @@ impl State {
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
             return;
+        }
+        if let Some(host) = crate::host::host()
+            && host.dxr().is_some()
+        {
+            let is_builder = crate::pipeline::is_builder(self.pipeline as This);
+            let uses_bvh = p.stages.iter().any(|s| {
+                s.root_srvs.iter().any(|&(slot, _)| {
+                    slot == victory_shader::emit::SLOT_MEMORY
+                        || slot == victory_shader::emit::SLOT_TLAS
+                })
+            });
+            let mut addresses = Vec::new();
+            for root in self.roots_ref(true) {
+                if let Root::View(address) = root {
+                    addresses.push(*address);
+                }
+            }
+            crate::memory::dxr_on_dispatch(
+                host,
+                &list.list,
+                &addresses,
+                is_builder,
+                uses_bvh,
+                0,
+            );
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);

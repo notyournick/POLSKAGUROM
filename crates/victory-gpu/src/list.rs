@@ -177,6 +177,51 @@ pub(crate) fn tables_done(lists: &[This]) {
     }
 }
 
+#[cfg(windows)]
+fn is_thin_list(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: `this` is non-null; check its vtable pointer against our thin tables.
+    let vtable = unsafe { *this.cast::<*const std::ffi::c_void>() };
+    std::ptr::eq(vtable, (&raw const THIN_FUNCTIONS.0).cast())
+        || std::ptr::eq(vtable, (&raw const NEWER_THIN_FUNCTIONS.0).cast())
+}
+
+/// Whether `this` is one of our command lists.
+#[cfg(windows)]
+pub(crate) fn is_list(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: `this` is non-null; check its vtable pointer against ours.
+    let vtable = unsafe { *this.cast::<*const std::ffi::c_void>() };
+    std::ptr::eq(vtable, (&raw const LIST_FUNCTIONS.0).cast())
+        || std::ptr::eq(vtable, (&raw const NEWER_LIST_FUNCTIONS.0).cast())
+        || std::ptr::eq(vtable, (&raw const THIN_FUNCTIONS.0).cast())
+        || std::ptr::eq(vtable, (&raw const NEWER_THIN_FUNCTIONS.0).cast())
+}
+
+/// Runs `f` with `this`'s host list and draw state; `false` if `this` is not
+/// a list of ours with a host list.
+#[cfg(windows)]
+pub(crate) fn with_host(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) -> bool {
+    if is_thin_list(this) {
+        // SAFETY: `this` has one of our thin list vtables (`List` layout) and the
+        // title records onto a command list from one thread at a time.
+        let front = unsafe { &mut (*(this as *mut List)).thin };
+        return front.drain_and_with_host(f);
+    }
+    if !is_list(this) || host_list(this).is_none() {
+        return false;
+    }
+    with_state(this, f);
+    true
+}
+
 /// The host list behind a title list, if there is a host GPU.
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {

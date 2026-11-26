@@ -77,19 +77,215 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR: (u8, u32) = (1, 32);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Set {
+pub enum AmbientMode {
     Off,
     Estimate(f32),
     Constant(f32),
 }
 
-fn parse(set: &str) -> Set {
-    let set = set.trim();
-    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
-    match set.strip_prefix("constant:") {
-        Some(level) => number(level).map_or(Set::Off, Set::Constant),
-        None => number(set).map_or(Set::Off, Set::Estimate),
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AmbientConfig {
+    pub mode: AmbientMode,
+    pub air: f32,
+    pub shade: [f32; 2],
+}
+
+impl Default for AmbientConfig {
+    fn default() -> Self {
+        Self {
+            mode: AmbientMode::Off,
+            air: 0.0,
+            shade: [1.0, 0.6],
+        }
     }
+}
+
+type Set = AmbientMode;
+
+pub fn parse_mode(text: &str) -> AmbientMode {
+    let trimmed = text.trim();
+    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("constant:") {
+        number(&trimmed[9..]).map_or(AmbientMode::Off, AmbientMode::Constant)
+    } else {
+        number(trimmed).map_or(AmbientMode::Off, AmbientMode::Estimate)
+    }
+}
+
+pub fn parse_shade(text: &str, default: [f32; 2]) -> [f32; 2] {
+    let mut shade = default;
+    let mut parts = text.split(',');
+    if let Some(s) = parts.next() {
+        if let Ok(v) = s.trim().parse::<f32>() {
+            if v.is_finite() && v >= 0.0 {
+                shade[0] = v;
+            }
+        }
+    }
+    if let Some(r) = parts.next() {
+        if let Ok(v) = r.trim().parse::<f32>() {
+            if v.is_finite() && v > 0.0 {
+                shade[1] = v;
+            }
+        }
+    }
+    shade
+}
+
+fn parse_explicit_mode(val: &str) -> Result<AmbientMode, &'static str> {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("off")
+        || trimmed.parse::<f32>().ok().is_some_and(|v| v == 0.0)
+    {
+        return Ok(AmbientMode::Off);
+    }
+    match parse_mode(trimmed) {
+        AmbientMode::Off => Err("invalid ambient value"),
+        mode => Ok(mode),
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    let hash = line.find('#');
+    let slashes = line.find("//");
+    let end = match (hash, slashes) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => line.len(),
+    };
+    line[..end].trim()
+}
+
+pub fn parse_ambient_file(contents: &str, base: AmbientConfig) -> Result<AmbientConfig, &'static str> {
+    let mut cfg = base;
+    let mut any_line = false;
+    for raw in contents.lines() {
+        let line = strip_comment(raw);
+        if line.is_empty() {
+            continue;
+        }
+        any_line = true;
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "ambient" | "mode" | "victory_ambient" => {
+                    cfg.mode = parse_explicit_mode(val)?;
+                }
+                "air" | "victory_ambient_air" => {
+                    if val.eq_ignore_ascii_case("off")
+                        || val.parse::<f32>().ok().is_some_and(|x| x == 0.0)
+                    {
+                        cfg.air = 0.0;
+                    } else if let Some(x) = val
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|x| x.is_finite() && *x > 0.0)
+                    {
+                        cfg.air = x;
+                    } else {
+                        return Err("invalid air value");
+                    }
+                }
+                "shade" | "victory_ambient_shade" => {
+                    let mut parts = val.split(',');
+                    let s = parts
+                        .next()
+                        .and_then(|p| p.trim().parse::<f32>().ok())
+                        .filter(|x| x.is_finite() && *x >= 0.0);
+                    let r = parts
+                        .next()
+                        .and_then(|p| p.trim().parse::<f32>().ok())
+                        .filter(|x| x.is_finite() && *x > 0.0);
+                    match (s, r, parts.next()) {
+                        (Some(s), Some(r), None) => cfg.shade = [s, r],
+                        _ => return Err("invalid shade value"),
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            cfg.mode = parse_explicit_mode(line)?;
+        }
+    }
+    if !any_line {
+        return Err("empty ambient file");
+    }
+    Ok(cfg)
+}
+
+pub struct AmbientReloader {
+    path: std::path::PathBuf,
+    base: AmbientConfig,
+    current: AmbientConfig,
+    min_interval: std::time::Duration,
+    last_check: Option<std::time::Instant>,
+    last_stamp: Option<(Option<std::time::SystemTime>, u64)>,
+}
+
+impl AmbientReloader {
+    pub fn new(
+        path: std::path::PathBuf,
+        base: AmbientConfig,
+        min_interval: std::time::Duration,
+    ) -> Self {
+        let mut current = base;
+        let mut last_stamp = None;
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(cfg) = parse_ambient_file(&text, base) {
+                    current = cfg;
+                    last_stamp = Some((meta.modified().ok(), meta.len()));
+                }
+            }
+        }
+        Self {
+            path,
+            base,
+            current,
+            min_interval,
+            last_check: None,
+            last_stamp,
+        }
+    }
+
+    pub fn current(&self) -> AmbientConfig {
+        self.current
+    }
+
+    pub fn poll(&mut self, now: std::time::Instant) -> Option<AmbientConfig> {
+        if let Some(last) = self.last_check {
+            if now.saturating_duration_since(last) < self.min_interval {
+                return None;
+            }
+        }
+        self.last_check = Some(now);
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return None;
+        };
+        let stamp = (meta.modified().ok(), meta.len());
+        if self.last_stamp == Some(stamp) {
+            return None;
+        }
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return None;
+        };
+        let Ok(new_cfg) = parse_ambient_file(&text, self.base) else {
+            return None;
+        };
+        self.last_stamp = Some(stamp);
+        if new_cfg != self.current {
+            self.current = new_cfg;
+            Some(new_cfg)
+        } else {
+            None
+        }
+    }
+}
+
+fn parse(set: &str) -> Set {
+    parse_mode(set)
 }
 
 fn set() -> Set {
@@ -97,9 +293,19 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+fn ambient_file() -> Option<&'static std::path::PathBuf> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        std::env::var_os("VICTORY_AMBIENT_FILE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+    .as_ref()
+}
+
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::builder_runs()
+    (ambient_file().is_some() || set() != Set::Off) && !crate::pipeline::builder_runs()
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -116,15 +322,45 @@ fn air() -> f32 {
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
     *SET.get_or_init(|| {
-        let mut shade = [1.0, 0.6];
         let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
-        for (to, v) in shade.iter_mut().zip(set.split(',')) {
-            if let Ok(v) = v.trim().parse() {
-                *to = v;
-            }
-        }
-        shade
+        parse_shade(&set, [1.0, 0.6])
     })
+}
+
+fn base_config() -> AmbientConfig {
+    AmbientConfig {
+        mode: set(),
+        air: air(),
+        shade: shade(),
+    }
+}
+
+fn current_config() -> AmbientConfig {
+    static RELOADER: OnceLock<Option<Mutex<AmbientReloader>>> = OnceLock::new();
+    let Some(lock) = RELOADER
+        .get_or_init(|| {
+            ambient_file().map(|p| {
+                Mutex::new(AmbientReloader::new(
+                    p.clone(),
+                    base_config(),
+                    std::time::Duration::from_secs(1),
+                ))
+            })
+        })
+        .as_ref()
+    else {
+        return base_config();
+    };
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cfg) = guard.poll(std::time::Instant::now()) {
+        tracing::info!(
+            ?cfg.mode,
+            air = cfg.air,
+            shade = ?cfg.shade,
+            "reloaded VICTORY_AMBIENT_FILE"
+        );
+    }
+    guard.current()
 }
 
 const SOURCE: &str = r#"
@@ -429,15 +665,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
-        Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
-        Set::Constant(level) => (0.0, level),
+    let cfg = current_config();
+    let (level, constant) = match cfg.mode {
+        AmbientMode::Off => return false,
+        AmbientMode::Estimate(level) => (level, 0.0f32),
+        AmbientMode::Constant(level) => (0.0, level),
     };
     if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if role == Role::Air && (constant > 0.0 || cfg.air == 0.0) {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -450,7 +687,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let [strength, radius] = shade();
+    let [strength, radius] = cfg.shade;
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; 12];
     for (to, v) in words.iter_mut().zip(floats) {
@@ -460,7 +697,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[10] = cfg.air.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
