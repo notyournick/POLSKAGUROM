@@ -12174,6 +12174,30 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Keeps non-finite floats out of colour histories without modifying integer targets.
+    fn finite_colour(&mut self, colour: V) -> V {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1")) {
+            return colour;
+        }
+
+        let c = self.cur;
+        let bits = self.as_int(colour);
+        let magnitude = self.s.m.i32(0x7fff_ffff);
+        let abs = self.s.m.bin(c, Bin::And, bits, magnitude);
+        let infinity = self.s.m.i32(f32::INFINITY.to_bits());
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, infinity);
+        let inf = self.s.m.cmp(c, pred::EQ, abs, infinity);
+        let sign_bit = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+        let max_half = self.s.m.i32(65_504f32.to_bits());
+        let bounded_inf = self.s.m.bin(c, Bin::Or, sign, max_half);
+        let finite = self.s.m.select(c, inf, bounded_inf, bits);
+        let zero = self.s.m.i32(0);
+        let clean = self.s.m.select(c, nan, zero, finite);
+        self.as_float(clean)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -12376,6 +12400,7 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            let float_colour = el.kind == 16 && el.comp == 9;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -12387,6 +12412,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let x = if float_colour { self.finite_colour(x) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
