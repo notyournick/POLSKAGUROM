@@ -447,8 +447,19 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        // Host lists keep their staging allocation until reset, after the
+        // GPU submission. Only the additional staging delay is tunable.
+        lock(&STAGING).resting.push_back((now().saturating_add(staging_rest()), self.0));
     }
+}
+
+fn staging_rest() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_REST_MS").ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(REST)
+    })
 }
 
 /// Parses `VICTORY_STAGING_CAP_MB` (default: 512 MiB on <= 32 GiB RAM, 1024 MiB otherwise; clamp 128..=2048).
