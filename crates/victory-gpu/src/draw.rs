@@ -471,6 +471,8 @@ pub(crate) struct State {
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// Read-only descriptors made readable during this list recording.
+    srv_memo: std::collections::HashMap<SrvMemoKey, (u64, bool)>,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
@@ -504,6 +506,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.srv_memo.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -3707,6 +3710,51 @@ impl State {
         }
     }
 
+    fn prepare_srv(&mut self, list: &HostList, handle: u64, kind: ResourceType, view: &View) {
+        let mode = table_memo_mode();
+        let Some(key) = srv_memo_key(mode, handle, kind, view) else {
+            if readable(list, kind, view) {
+                self.after_external(list);
+            }
+            return;
+        };
+        let tested = TESTED_DEPTH.get();
+        let epoch = list.epoch();
+        let previous = self.srv_memo.get(&key).copied().filter(|(done, _)| *done == epoch);
+        if let Some((_, hit_depth)) = previous
+            && mode == TableMemoMode::On
+        {
+            TESTED_DEPTH.set((tested.0, tested.1 || hit_depth));
+            note_table_memo(true, false);
+            return;
+        }
+        let verify = previous.map(|(_, depth)| (list.deferred_step_count(), depth));
+        TESTED_DEPTH.set((tested.0, false));
+        let changed_bindings = readable(list, kind, view);
+        let hit_depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested.0, tested.1 || hit_depth));
+        if changed_bindings {
+            self.after_external(list);
+        }
+        let mismatch = verify.is_some_and(|(steps, expected)| {
+            epoch != list.epoch() || steps != list.deferred_step_count()
+                || expected != hit_depth || changed_bindings
+                || crate::residency::staging_deferred()
+        });
+        if self.srv_memo.len() >= 4096 {
+            self.srv_memo.clear();
+        }
+        // A staging refusal or a new host copy means the next bind must retry.
+        if !changed_bindings && !crate::residency::staging_deferred()
+            && srv_memo_key(mode, handle, kind, view) == Some(key)
+        {
+            self.srv_memo.insert(key, (list.epoch(), hit_depth));
+        } else {
+            self.srv_memo.remove(&key);
+        }
+        note_table_memo(previous.is_some(), mismatch);
+    }
+
     fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -3719,9 +3767,7 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            if readable(list, u.kind, &view) {
-                self.after_external(list);
-            }
+            self.prepare_srv(list, handle, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4706,6 +4752,83 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableMemoMode {
+    Off,
+    On,
+    Verify,
+}
+
+fn table_memo_mode() -> TableMemoMode {
+    static MODE: std::sync::OnceLock<TableMemoMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TABLE_MEMO").as_deref() {
+        Ok("1") => TableMemoMode::On,
+        Ok("verify") => TableMemoMode::Verify,
+        _ => TableMemoMode::Off,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SrvMemoKey {
+    handle: u64,
+    words: [u64; 4],
+    resource: usize,
+    serial: u64,
+    tested_depth: usize,
+}
+
+fn srv_memo_key(mode: TableMemoMode, handle: u64, kind: ResourceType, view: &View) -> Option<SrvMemoKey> {
+    if mode == TableMemoMode::Off || kind != ResourceType::Srv || crate::residency::staging_deferred() {
+        return None;
+    }
+    // Only direct SRVs with known ownership. Placed or aliased views can
+    // acquire another backing resource without any change to their record.
+    let View::Shader(resource, _) = view else { return None };
+    let texture = *resource as This;
+    if crate::resource::alias_of(texture).is_some() {
+        return None;
+    }
+    let serial = match crate::resource::made_copy(texture) {
+        Some(copy) => copy.serial,
+        None if crate::resource::buffer_bytes(texture).is_some() => 0,
+        _ => return None,
+    };
+    // The caller resolved this handle to a valid 32-byte heap slot.
+    let words = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+    Some(SrvMemoKey { handle, words, resource: *resource, serial, tested_depth: TESTED_DEPTH.get().0 })
+}
+
+static TABLE_MEMO_TOTALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+thread_local! {
+    static TABLE_MEMO_LOCAL: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+fn note_table_memo(hit: bool, mismatch: bool) {
+    if mismatch {
+        TABLE_MEMO_TOTALS[2].fetch_add(1, Ordering::Relaxed);
+        once!("descriptor-table memo verification found a mismatch");
+    }
+    TABLE_MEMO_LOCAL.with(|local| {
+        let [attempts, hits] = local.get();
+        let batch = [attempts + 1, hits + u64::from(hit)];
+        if batch[0] < 256 {
+            local.set(batch);
+        } else {
+            local.set([0; 2]);
+            for (total, count) in TABLE_MEMO_TOTALS.iter().zip(batch) {
+                total.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+pub(crate) fn table_memo_status() {
+    if table_memo_mode() != TableMemoMode::Off {
+        let [lookups, hits, mismatches] = TABLE_MEMO_TOTALS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        tracing::info!(lookups, hits, mismatches, "descriptor-table memo since previous report");
     }
 }
 
