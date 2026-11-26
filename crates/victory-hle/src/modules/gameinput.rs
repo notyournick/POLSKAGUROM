@@ -310,6 +310,7 @@ struct Registration {
     status: u32,
     context: usize,
     callback: DeviceCallback,
+    enumerating: bool,
 }
 
 impl Registration {
@@ -483,7 +484,14 @@ impl State {
         keys: Vec<KeyState>,
     ) -> Vec<Event> {
         let now = now();
-        let mut events = std::mem::take(&mut self.pending);
+        let mut events = Vec::new();
+        for event in std::mem::take(&mut self.pending) {
+            if self.callbacks.iter().any(|r| r.token == event.registration.token && r.enumerating) {
+                self.pending.push(event);
+            } else {
+                events.push(event);
+            }
+        }
         if one_pad {
             let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -536,12 +544,16 @@ impl State {
             } else {
                 (STATUS_CONNECTED, 0)
             };
-            events.extend(
-                self.callbacks
-                    .iter()
-                    .filter(|r| r.matches(devices, index) && r.status & STATUS_CONNECTED != 0)
-                    .map(|r| r.event(index, now, current, previous)),
-            );
+            for registration in self.callbacks.iter()
+                .filter(|r| r.matches(devices, index) && r.status & STATUS_CONNECTED != 0)
+            {
+                let event = registration.event(index, now, current, previous);
+                if registration.enumerating {
+                    self.pending.push(event);
+                } else {
+                    events.push(event);
+                }
+            }
         }
     }
 }
@@ -788,7 +800,13 @@ extern "system" fn register_device(
         status,
         context: context as usize,
         callback,
+        enumerating: enumeration != 0 && enumeration != ASYNC_ENUMERATION,
     };
+    // Publish the token before the callback becomes visible to polling.
+    if !out.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { out.write(registration.token) };
+    }
     let mut found = Vec::new();
     {
         let mut state = hub.state();
@@ -810,11 +828,13 @@ extern "system" fn register_device(
             state.pending.append(&mut found);
         }
     }
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(registration.token) };
-    }
     hub.deliver(found);
+    if registration.enumerating
+        && let Some(active) = hub.state().callbacks.iter_mut()
+            .find(|r| r.token == registration.token)
+    {
+        active.enumerating = false;
+    }
     S_OK
 }
 /// Guide button and keyboard layout callbacks: neither ever changes here.
