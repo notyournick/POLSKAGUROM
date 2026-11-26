@@ -168,6 +168,7 @@ enum Op {
 struct Inst {
     ty: Ty,
     op: Op,
+    precise: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -410,7 +411,11 @@ impl Module {
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst {
+            ty,
+            op,
+            precise: false,
+        });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -419,6 +424,21 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+
+    /// Prevents DXIL contraction of a floating-point binary instruction.
+    pub fn mark_precise(&mut self, v: V) {
+        let V::Inst(i) = v else {
+            panic!("precise requires an instruction")
+        };
+        assert!(matches!(self.insts[i as usize].op, Op::Bin(..)));
+        assert_eq!(
+            self.types[self.insts[i as usize].ty.0 as usize],
+            TypeDef::Float
+        );
+        self.insts[i as usize].precise = true;
+        // Create the canonical !{i32 1} operand only for opt-in modules.
+        self.i32(1);
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -454,6 +474,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            precise: false,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -769,6 +790,13 @@ impl Module {
             }
         };
 
+        let precise = layout.iter().any(|&b| {
+            self.blocks[b]
+                .body
+                .iter()
+                .any(|&i| self.insts[i as usize].precise)
+        });
+        let precise_md = self.mds.len() as u64 + 1;
         w.enter(METADATA_BLOCK, 3);
         for m in &self.mds {
             match m {
@@ -782,6 +810,12 @@ impl Module {
                     w.record(3, &r);
                 }
             }
+        }
+        if precise {
+            let ty = self.type_ids[&TypeDef::Int(32)];
+            let one = self.const_ids[&(Ty(ty), Const::Int(1))];
+            w.record(2, &[u64::from(ty), const_id(one)]);
+            w.record(3, &[self.mds.len() as u64 + 1]);
         }
         for (name, nodes) in &self.named {
             w.record(4, &chars(name));
@@ -812,6 +846,11 @@ impl Module {
         {
             let mut r = vec![id as u64];
             r.extend(chars(kind));
+            w.record(6, &r);
+        }
+        if precise {
+            let mut r = vec![14];
+            r.extend(chars("dx.precise"));
             w.record(6, &r);
         }
         w.exit();
@@ -891,6 +930,22 @@ impl Module {
                 }
             }
         }
+        if precise {
+            // Attachment indices count every instruction, including void
+            // instructions and terminators, in the emitted block order.
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            let mut ordinal = 0;
+            for b in layout.iter().map(|&b| &self.blocks[b]) {
+                for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
+                    if self.insts[i as usize].precise {
+                        w.record(11, &[ordinal, 14, precise_md]);
+                    }
+                    ordinal += 1;
+                }
+                ordinal += 1;
+            }
+            w.exit();
+        }
         w.exit();
         w.exit();
         w.finish()
@@ -904,6 +959,7 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.

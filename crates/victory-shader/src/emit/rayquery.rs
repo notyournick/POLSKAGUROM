@@ -6,6 +6,10 @@ use super::bitcode::{Attr, Bin, Cast, Term};
 use super::shader::{Shader, flags};
 use super::{HostShader, SLOT_TLAS};
 
+pub const RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x04;
+pub const RAY_FLAG_CULL_NON_OPAQUE: u32 = 0x80;
+pub const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
 pub const DEFAULT_MAX_PROCEED_STEPS: u32 = 1024;
 pub const MIN_PROCEED_STEPS: u32 = 1;
 pub const MAX_PROCEED_STEPS: u32 = 65_536;
@@ -56,6 +60,29 @@ impl Default for RayQueryConfig {
 /// `Abort()` on overflow), and writes 36 bytes of committed hit data to `out_uav_slot`
 /// (`RWByteAddressBuffer` at `u<out_uav_slot>, space1`).
 pub fn emit_rayquery_compute_shader(cfg: RayQueryConfig, threads_x: u32) -> HostShader {
+    emit_rayquery_shader(cfg, threads_x, None)
+}
+
+/// Emits a bounded RayQuery whose non-opaque candidates are accepted only when
+/// their geometry index modulo 32 is present in `alpha_geom_mask`.
+/// `accept_first_hit` ends traversal as soon as an accepted hit is found.
+pub fn emit_rayquery_alpha_test_shader(
+    mut cfg: RayQueryConfig,
+    alpha_geom_mask: u32,
+    accept_first_hit: bool,
+    threads_x: u32,
+) -> HostShader {
+    if accept_first_hit {
+        cfg.const_ray_flags |= RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+    }
+    emit_rayquery_shader(cfg, threads_x, Some(alpha_geom_mask))
+}
+
+fn emit_rayquery_shader(
+    cfg: RayQueryConfig,
+    threads_x: u32,
+    alpha_geom_mask: Option<u32>,
+) -> HostShader {
     assert_ne!(
         cfg.rays_srv_slot, cfg.tlas_slot,
         "rays_srv_slot and tlas_slot must be distinct"
@@ -153,11 +180,32 @@ pub fn emit_rayquery_compute_shader(cfg: RayQueryConfig, threads_x: u32) -> Host
     s.m.terminate(loop_head, Term::CondBr(proceed, loop_body, loop_done));
 
     // Loop body: optionally commit non-opaque triangle hits
+    let candidate = if cfg.commit_non_opaque || alpha_geom_mask.is_some() {
+        Some(s.rq_candidate_type(loop_body, rq))
+    } else {
+        None
+    };
     if let Some(c_bb) = commit_bb {
-        let cand = s.rq_candidate_type(loop_body, rq);
+        let cand = candidate.expect("candidate type queried for non-opaque commits");
         let is_tri = s.m.cmp(loop_body, ICMP_EQ, cand, zero_i32);
-        s.m.terminate(loop_body, Term::CondBr(is_tri, c_bb, check_limit_bb));
+        let cand_bb = if alpha_geom_mask.is_some() {
+            s.m.new_block()
+        } else {
+            c_bb
+        };
+        s.m.terminate(loop_body, Term::CondBr(is_tri, cand_bb, check_limit_bb));
 
+        if let Some(mask) = alpha_geom_mask {
+            let geom = s.rq_candidate_geometry_index(cand_bb, rq);
+            let thirty_one = s.m.i32(31);
+            let geom_mod = s.m.bin(cand_bb, Bin::And, geom, thirty_one);
+            let one = s.m.i32(1);
+            let bit = s.m.bin(cand_bb, Bin::Shl, one, geom_mod);
+            let mask = s.m.i32(mask);
+            let masked = s.m.bin(cand_bb, Bin::And, mask, bit);
+            let skip = s.m.cmp(cand_bb, ICMP_EQ, masked, zero_i32);
+            s.m.terminate(cand_bb, Term::CondBr(skip, check_limit_bb, c_bb));
+        }
         s.rq_commit_non_opaque_triangle_hit(c_bb, rq);
         s.m.terminate(c_bb, Term::Br(check_limit_bb));
     } else {

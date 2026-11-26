@@ -1580,7 +1580,10 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            let (_, ran_pass) = list.twin_use_sync(self.depth as This, false, true);
+            if ran_pass {
+                self.after_external(list);
+            }
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -1823,18 +1826,24 @@ impl State {
                         continue;
                     }
                     if srv && slot == victory_shader::emit::SLOT_TLAS {
-                        if compute
-                            && let Some(tlas_va) = crate::host::host()
+                        let tlas_va = if compute {
+                            crate::host::host()
                                 .and_then(|h| h.dxr())
                                 .and_then(|dxr| {
-                                    dxr.try_lock().ok().and_then(|e| e.current_tlas_gpu_va())
+                                    dxr.lock().ok().and_then(|e| list.with_dxr_recording(|recording| e.acquire_tlas_recorded(recording)))
                                 })
-                                .filter(|&va| va != 0)
-                        {
-                            // SAFETY: an open list; `tlas_va` is a live TLAS GPU VA.
-                            unsafe {
-                                l.SetComputeRootShaderResourceView(param, tlas_va);
-                            }
+                                .filter(|(va, _)| *va != 0)
+                        } else {
+                            None
+                        };
+                        let Some((tlas_va, lease)) = tlas_va else {
+                            once!("a shader reads TLAS (slot 251) without a valid effective TLAS: the dispatch is dropped");
+                            return false;
+                        };
+                        list.keep_dxr(lease);
+                        // SAFETY: an open list; `tlas_va` is a live nonzero TLAS GPU VA.
+                        unsafe {
+                            l.SetComputeRootShaderResourceView(param, tlas_va);
                         }
                         continue;
                     }
@@ -2135,7 +2144,7 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -2219,7 +2228,7 @@ impl State {
     /// uploading and flipped to their real descriptors before a one-shot
     /// decoration bake draw samples them.
     fn flush_for_bake(
-        &self,
+        &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
         mut sync: Option<&mut BakeSync>,
@@ -2289,7 +2298,9 @@ impl State {
                         {
                             let was_staged = crate::texture::is_staged(resource);
                             let _ = crate::residency::take_staging_deferred();
-                            readable(list, sampled.kind, &view);
+                            if readable(list, sampled.kind, &view) {
+                                self.after_external(list);
+                            }
                             let failed = crate::residency::take_staging_deferred() || crate::residency::upload_refused();
                             if !was_staged {
                                 crate::texture::unstage(resource);
@@ -2335,19 +2346,20 @@ impl State {
     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        if p.stages.iter().any(|s| {
+        let bake = p.stages.iter().any(|s| {
             let h = s.shader.hash.as_str();
             BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
-        }) {
-            return true;
-        }
-        self.depth == 0
+        }) || (self.depth == 0
             && self.targets.len() >= 4
             && self
                 .targets
                 .first()
                 .and_then(|&t| crate::resource::texture_kind(t as This))
-                .is_some_and(|(w, h, _)| w >= 512 && w == u64::from(h))
+                .is_some_and(|(w, h, _)| w >= 512 && w == u64::from(h)));
+        if bake {
+            crate::residency::note_bake_frame_active(crate::frame::current());
+        }
+        bake
     }
 
     /// Runs the pass that uploads textures picked by index
@@ -2359,7 +2371,7 @@ impl State {
     /// on a dedicated internal command list and descriptors are published only
     /// after the GPU copy finishes so concurrent `VICTORY_THIN=1` lists can
     /// never submit a bake draw ahead of its texture uploads.
-    fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+    fn early_textures(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = early_budgets();
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
@@ -2577,7 +2589,7 @@ impl State {
     /// are missed (hook the page-mapping events for those).
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
     fn heap_textures(
-        &self,
+        &mut self,
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
@@ -2902,6 +2914,9 @@ impl State {
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+            if sync_bake || baking {
+                crate::residency::note_bake_frame_active(crate::frame::current());
+            }
             let (view, bake_key) = if sync_bake {
                 match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
                     Some((view, key)) => (Some(view), Some(key)),
@@ -3013,7 +3028,9 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
-                readable(list, sampled.kind, view);
+                if readable(list, sampled.kind, view) {
+                    self.after_external(list);
+                }
                 crate::texture::PICKING.set(None);
             }
             // A failed or deferred staging allocation leaves this slot due.
@@ -3211,11 +3228,11 @@ impl State {
             }
             crate::memory::dxr_on_dispatch(
                 host,
-                &list.list,
+                list,
                 &addresses,
                 is_builder,
                 uses_bvh,
-                0,
+                crate::frame::current(),
             );
         }
         if !self.bind(list, p, true) {
@@ -3690,7 +3707,7 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -3702,7 +3719,9 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            if readable(list, u.kind, &view) {
+                self.after_external(list);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -3826,7 +3845,9 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                        if readable(list, u.kind, &view) {
+                self.after_external(list);
+            }
                     }
                 }
                 for k in selected {
@@ -3837,7 +3858,9 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        if readable(list, kind, &view) {
+                            self.after_external(list);
+                        }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -3910,7 +3933,9 @@ impl State {
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            if readable(list, kind, &view) {
+                            self.after_external(list);
+                        }
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
@@ -3950,7 +3975,9 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            if readable(list, kind, &view) {
+                            self.after_external(list);
+                        }
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4682,7 +4709,7 @@ impl RecordHash {
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -4706,6 +4733,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
     }
+    let mut ran_pass = false;
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
@@ -4727,7 +4755,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 crate::texture::upload_from(list, *resource as This, first);
             }
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            let (_, passed) = list.twin_use_sync(*resource as This, false, false);
+            ran_pass |= passed;
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -4759,12 +4788,15 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, true) {
+            let (has_twin, passed) = list.twin_use_sync(*resource as This, true, true);
+            ran_pass |= passed;
+            if !has_twin {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
         }
         _ => {}
     }
+    ran_pass
 }
 
 /// The pixel shaders whose draws get their slots listed

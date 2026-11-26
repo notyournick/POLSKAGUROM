@@ -67,6 +67,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         // clogging the cold compiler queue; skip unless VICTORY_RT_RESOLVE=1.
         std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
     });
+    if !skip_rt {
+        static LOGGED_RT: OnceLock<()> = OnceLock::new();
+        LOGGED_RT.get_or_init(|| {
+            tracing::info!("rtgi: CS_RaytracingResolve enabled (not left_out)");
+        });
+    }
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
     }
@@ -78,6 +84,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         }
         std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
     });
+    if !skip_activate {
+        static LOGGED_ACTIVATE: OnceLock<()> = OnceLock::new();
+        LOGGED_ACTIVATE.get_or_init(|| {
+            tracing::info!("rtgi: CS_ScreenProbes_ActivateRays enabled (not left_out)");
+        });
+    }
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
@@ -349,13 +361,23 @@ const MAKING: u8 = 3;
 /// the first minute and a half of the world ran at 0.5 to 1.6 s a frame,
 /// dropping up to 2,900 draws a frame (run shaders-1).
 /// `VICTORY_PIPELINE_SLOW=0`: in the order the title creates them, as before.
+pub fn pso_heavy_concurrency_cap(logical_cpus: usize) -> usize {
+    (logical_cpus / 4).clamp(1, 7)
+}
+
 fn slow_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
+        if let Some(cap) = std::env::var("VICTORY_PSO_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            cap.clamp(1, 16)
+        } else if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+            pso_heavy_concurrency_cap(cpus).min(worker_count(None, cpus))
         }
     })
 }

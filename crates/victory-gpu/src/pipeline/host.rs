@@ -608,6 +608,16 @@ impl HostPipeline {
         };
         // Held until the pipeline is made: the descriptions point into them.
         let dxils: Vec<Arc<Vec<u8>>> = stages.iter().map(|(s, _)| s.dxil()).collect::<Option<_>>()?;
+        for d in &dxils {
+            if !d.is_empty() && !crate::pipeline::is_valid_dxbc_bytecode(d) {
+                tracing::warn!(
+                    ?shaders,
+                    len = d.len(),
+                    "refusing non-DXBC or truncated shader bytecode before CreatePipelineState"
+                );
+                return None;
+            }
+        }
         let code = |i: usize| {
             dxils.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |d| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: d.as_ptr().cast(),
@@ -632,7 +642,15 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        dxil_bytes = code(0).BytecodeLength,
+                        root_params = params.len(),
+                        samplers = samplers.len(),
+                        threads = ?stages.first().and_then(|(s, _)| s.translated()).and_then(|t| t.threads),
+                        "host pipeline refused"
+                    );
                     host.log_messages();
                     return None;
                 }

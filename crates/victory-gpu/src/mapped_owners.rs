@@ -259,3 +259,32 @@ fn maybe_log_ramline() {
         tracing::info!("{}", format_ramline(&snapshot()));
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocatorTrimStats {
+    pub trim_runs: u64,
+    pub lists_dropped: u64,
+    pub scratch_bytes_freed: u64,
+}
+
+static TRIM_RUNS: AtomicU64 = AtomicU64::new(0);
+static LISTS_DROPPED: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_BYTES_FREED: AtomicU64 = AtomicU64::new(0);
+
+/// Records an idle command-list/allocator trim pass.
+pub fn record_allocator_trim(lists_dropped: u64, scratch_bytes_freed: u64) {
+    if lists_dropped > 0 {
+        TRIM_RUNS.fetch_add(1, Ordering::Relaxed);
+        LISTS_DROPPED.fetch_add(lists_dropped, Ordering::Relaxed);
+        SCRATCH_BYTES_FREED.fetch_add(scratch_bytes_freed, Ordering::Relaxed);
+    }
+}
+
+/// Returns a relaxed snapshot of command-list/allocator trim statistics.
+pub fn allocator_trim_stats() -> AllocatorTrimStats {
+    AllocatorTrimStats {
+        trim_runs: TRIM_RUNS.load(Ordering::Relaxed),
+        lists_dropped: LISTS_DROPPED.load(Ordering::Relaxed),
+        scratch_bytes_freed: SCRATCH_BYTES_FREED.load(Ordering::Relaxed),
+    }
+}

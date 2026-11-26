@@ -480,6 +480,9 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
+        if self._piece.is_none() && self.bytes > 0 {
+            crate::mapped_owners::record_free(crate::mapped_owners::OwnerKind::UploadBuffer, self.bytes);
+        }
     }
 }
 
@@ -527,7 +530,7 @@ pub(crate) fn staging_effective_idle_ms(base_idle_ms: u64, live_bytes: u64, pres
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let pressured = crate::residency::pressured();
+    let pressured = crate::residency::pressured() || crate::residency::shared_vram_pressured();
     let live_bytes = live_staging_bytes();
     {
         let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -559,7 +562,7 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
-    if pressured || live_staging_bytes() >= (512 << 20) {
+    if pressured || live_staging_bytes() >= (256 << 20) {
         let dropped = {
             let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *scratch)

@@ -372,7 +372,12 @@ extern "system" fn ffxDispatch(context: *mut *mut c_void, desc: *mut u8) -> u32 
                     continue;
                 }
                 let declared = desc.add(at + RESOURCE_STATE).cast::<u32>().read_unaligned();
-                match pass.texture(title as *const c_void, d3d12_state(declared), write) {
+                let host_tex = if ty == DISPATCH_UPSCALE && at == 24 && !write {
+                    pass.hdr_color_texture(title as *const c_void, d3d12_state(declared))
+                } else {
+                    pass.texture(title as *const c_void, d3d12_state(declared), write)
+                };
+                match host_tex {
                     Some(host) => patches.set(slot, host as usize),
                     None => {
                         tracing::warn!(slot = at, resource = title, "FidelityFX dispatch: not a texture of the title");

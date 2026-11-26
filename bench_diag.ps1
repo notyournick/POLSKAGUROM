@@ -24,9 +24,16 @@ param(
   [switch]$NoFsrRedirect,
   [string]$AmbientFile = "",
   [switch]$RamAudit,
+  [switch]$RayTracing,
   [switch]$DxrHw,
   [int]$DxrVramMB = 0,
-  [int]$DxrMaxProceed = 0
+  [int]$DxrMaxProceed = 0,
+  [switch]$RebarRing,
+  [int]$RebarRingMB = 0,
+  [int]$ListPoolMB = 0,
+  [int]$SharedVramCapMB = 0,
+  [string]$AsyncResident = "",
+  [int]$RipeBlocks = -1
 )
 
 $ErrorActionPreference = 'Continue'
@@ -92,7 +99,7 @@ if ($Preset -eq 'safe') {
   $env:VICTORY_JOIN_PARTS   = "8"
   $env:VICTORY_UPLOAD_AHEAD = "1"
 }
-if ($Preset -eq 'raytracing') {
+if ($Preset -eq 'raytracing' -or $RayTracing) {
   $env:VICTORY_BVH_BUILDER = "1"
 }
 if ($LandThreads -gt 0) { $env:VICTORY_LAND_THREADS = "$LandThreads" }
@@ -108,6 +115,12 @@ if ($CardTargetsRoomMB -gt 0) { $env:VICTORY_CARD_ROOM_FOR_TARGETS_MB = "$CardTa
 if ($VramEvict) { $env:VICTORY_VRAM_EVICT = "$VramEvict" }
 if ($AmbientFile) { $env:VICTORY_AMBIENT_FILE = "$AmbientFile" }
 if ($RamAudit) { $env:VICTORY_RAM_AUDIT = "1" }
+if ($RebarRing) { $env:VICTORY_REBAR_RING = "1" } else { $env:VICTORY_REBAR_RING = "0" }
+if ($RebarRingMB -gt 0) { $env:VICTORY_REBAR_RING_MB = "$RebarRingMB" }
+if ($ListPoolMB -gt 0) { $env:VICTORY_LIST_POOL_MB = "$ListPoolMB" }
+if ($SharedVramCapMB -gt 0) { $env:VICTORY_SHARED_VRAM_CAP_MB = "$SharedVramCapMB" }
+if ($AsyncResident) { $env:VICTORY_ASYNC_RESIDENT = "$AsyncResident" }
+if ($RipeBlocks -ge 0) { $env:VICTORY_RIPE_BLOCKS = "$RipeBlocks" }
 if ($DxrHw) { $env:VICTORY_DXR_HW = "1" }
 if ($DxrVramMB -gt 0) { $env:VICTORY_DXR_VRAM_MB = "$DxrVramMB" }
 if ($DxrMaxProceed -gt 0) { $env:VICTORY_DXR_MAX_PROCEED = "$DxrMaxProceed" }
@@ -345,6 +358,10 @@ if ($sysSamples.Count -gt 0) {
   }
   $ramGate = if ($maxPriv -le 24576 -and $maxWS -le 18432) { "PASS" } else { "FAIL" }
   Add-Line "Phase1 Gate Game RAM : $ramGate (Peak Game Priv <= 24576 MB & WS <= 18432 MB)"
+  $p5RamGate = if ($maxPriv -le 22528 -and $maxWS -le 16384) { "PASS" } else { "FAIL" }
+  Add-Line "Phase5 Gate Game RAM  : $p5RamGate (Peak Game Priv <= 22528 MB & WS <= 16384 MB)"
+  $p5ShrGate = if ($maxProcShrVram -le 512) { "PASS" } else { "FAIL" }
+  Add-Line "Phase5 Gate SharedVRAM: $p5ShrGate (Peak Game VRAM Shr <= 512 MB)"
   Add-Line "System Free RAM      : Min $minFree MB (context only; depends on background apps)"
 } else {
   Add-Line "Pre-Launch Free RAM  : $preFreeRamMB MB"
@@ -447,6 +464,8 @@ if (Test-Path -LiteralPath $log) {
       Add-Line ("{0,-18}: {1}" -f 'CardSent_MB', (& $avg 'card_sent_mb'))
       $cpuPrepGate = if ($summaryObj.CPU_prep_ms -le 15.0) { "PASS" } else { "FAIL" }
       Add-Line "Phase2 Gate CPU_prep : $cpuPrepGate (CPU_prep_ms <= 15.0 ms)"
+      $p5CopiesGate = if ($summaryObj.Copies_ms -le 10.0) { "PASS" } else { "FAIL" }
+      Add-Line "Phase5 Gate Copies_ms : $p5CopiesGate (Copies_ms <= 10.0 ms)"
 
       Add-Line ""
       Add-Line "--- TOP 5 WORST 3D INTERVALS (by ms_per_frame) ---"

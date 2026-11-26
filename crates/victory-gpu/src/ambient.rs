@@ -303,9 +303,46 @@ fn ambient_file() -> Option<&'static std::path::PathBuf> {
     .as_ref()
 }
 
+/// Determines whether the ambient lighting stand-in (`VICTORY_AMBIENT` & `VICTORY_AMBIENT_AIR`)
+/// should execute on the current dispatch.
+/// Automatically disables ambient whenever real RTGI (`builder_active` or `dxr_tlas_live`)
+/// is running, and immediately restores ambient fallback if RT stops or falls back.
+pub fn should_run_ambient(
+    ambient_configured: bool,
+    builder_active: bool,
+    dxr_tlas_live: bool,
+    force_override: bool,
+) -> bool {
+    if !ambient_configured {
+        return false;
+    }
+    if force_override {
+        return true;
+    }
+    !(builder_active || dxr_tlas_live)
+}
+
+fn force_override() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_FORCE").is_some_and(|v| v == "1"))
+}
+
+fn dxr_tlas_live() -> bool {
+    crate::host::host()
+        .and_then(|h| h.dxr())
+        .and_then(|dxr| dxr.try_lock().ok())
+        .is_some_and(|e| e.is_tlas_live())
+}
+
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (ambient_file().is_some() || set() != Set::Off) && !crate::pipeline::builder_runs()
+    let configured = ambient_file().is_some() || set() != Set::Off;
+    should_run_ambient(
+        configured,
+        crate::pipeline::builder_runs(),
+        dxr_tlas_live(),
+        force_override(),
+    )
 }
 
 /// The most the air scatters, as a multiple of the light around

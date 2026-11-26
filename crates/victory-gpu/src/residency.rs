@@ -3,7 +3,15 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Pageable};
+use windows::core::Interface;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FENCE_FLAG_NONE, D3D12_RESIDENCY_FLAG_NONE, D3D12_RESIDENCY_PRIORITY,
+    D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_NORMAL, ID3D12Device, ID3D12Device1,
+    ID3D12Device3, ID3D12Fence, ID3D12Pageable,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const MIB: u64 = 1 << 20;
@@ -162,9 +170,130 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VramAction {
+pub enum VramAction {
     Idle,
     Evict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoMemSnapshot {
+    pub local_budget: u64,
+    pub local_usage: u64,
+    pub shared_budget: u64,
+    pub shared_usage: u64,
+}
+
+pub fn decode_video_mem_full(video_mem: [u64; 4]) -> VideoMemSnapshot {
+    let [local_budget, local_usage, shared_budget, shared_usage] = video_mem;
+    VideoMemSnapshot {
+        local_budget,
+        local_usage,
+        shared_budget,
+        shared_usage,
+    }
+}
+
+pub fn parse_shared_vram_cap_mb(env_val: Option<&str>) -> u64 {
+    env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.clamp(128, 4096))
+        .unwrap_or(512)
+}
+
+pub fn parse_async_resident(env_val: Option<&str>) -> bool {
+    let Some(val) = env_val else {
+        return true;
+    };
+    !matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+pub fn vram_pressure_action_v2(
+    snap: VideoMemSnapshot,
+    was_evicting: bool,
+    shared_cap_bytes: u64,
+) -> VramAction {
+    if vram_pressure_action(snap.local_usage, snap.local_budget, was_evicting) == VramAction::Evict {
+        return VramAction::Evict;
+    }
+    if shared_cap_bytes > 0 {
+        if !was_evicting && snap.shared_usage >= shared_cap_bytes {
+            return VramAction::Evict;
+        }
+        if was_evicting && snap.shared_usage >= (shared_cap_bytes / 2) {
+            return VramAction::Evict;
+        }
+    }
+    VramAction::Idle
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResidencyClass {
+    Pinned,
+    Evictable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafeEvictCandidateV2 {
+    pub id: u64,
+    pub last_used_ms: u64,
+    pub size_bytes: u64,
+    pub evicted: bool,
+    pub class: ResidencyClass,
+    pub pin_count: u32,
+    pub bake_protected: bool,
+    pub last_submission: u64,
+}
+
+pub fn select_evict_candidates_v2(
+    entries: &[SafeEvictCandidateV2],
+    now_ms: u64,
+    min_idle_ms: u64,
+    finished_submission: u64,
+    target_free_bytes: u64,
+) -> Vec<u64> {
+    if target_free_bytes == 0 {
+        return Vec::new();
+    }
+    let mut eligible: Vec<SafeEvictCandidateV2> = entries
+        .iter()
+        .copied()
+        .filter(|e| {
+            !e.evicted
+                && e.class == ResidencyClass::Evictable
+                && e.pin_count == 0
+                && !e.bake_protected
+                && e.last_submission <= finished_submission
+                && now_ms.saturating_sub(e.last_used_ms) >= min_idle_ms
+        })
+        .collect();
+    eligible.sort_unstable_by_key(|e| (e.last_used_ms, e.id));
+
+    let mut selected = Vec::new();
+    let mut freed = 0u64;
+    for entry in eligible {
+        selected.push(entry.id);
+        freed = freed.saturating_add(entry.size_bytes);
+        if freed >= target_free_bytes {
+            break;
+        }
+    }
+    selected
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResidencyStats {
+    pub evictions: u64,
+    pub restores: u64,
+    pub evicted_bytes: u64,
+    pub pinned_count: u64,
+    pub evictable_count: u64,
+    pub bake_protected_count: u64,
+    pub budget_notifications: u64,
+    pub async_make_resident_calls: u64,
+    pub shared_vram_spill_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,15 +414,134 @@ struct PageableEntry {
     evicted: bool,
     evicting: bool,
     pinned: bool,
+    class: ResidencyClass,
+    pin_count: u32,
+    bake_protected: bool,
     last_submission: u64,
 }
 
 static PAGEABLES: OnceLock<Mutex<HashMap<u64, PageableEntry>>> = OnceLock::new();
 static EVICT_RESIDENCY_GATE: OnceLock<Mutex<()>> = OnceLock::new();
 static VRAM_EVICTING: AtomicBool = AtomicBool::new(false);
+static SHARED_VRAM_SPILL: AtomicBool = AtomicBool::new(false);
 static VRAM_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 static VRAM_RESTORES: AtomicU64 = AtomicU64::new(0);
 static VRAM_EVICTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static BUDGET_NOTIFICATIONS: AtomicU64 = AtomicU64::new(0);
+static ASYNC_MAKE_RESIDENT_CALLS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_BAKE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+struct BudgetWatch {
+    event: HANDLE,
+    _cookie: u32,
+}
+
+// SAFETY: Win32 event HANDLE is thread-safe for WaitForSingleObject(0).
+unsafe impl Send for BudgetWatch {}
+unsafe impl Sync for BudgetWatch {}
+
+static BUDGET_WATCH: OnceLock<BudgetWatch> = OnceLock::new();
+
+struct AsyncResidentFence {
+    fence: ID3D12Fence,
+    event: HANDLE,
+    next_val: u64,
+}
+
+// SAFETY: Access is serialized by Mutex.
+unsafe impl Send for AsyncResidentFence {}
+unsafe impl Sync for AsyncResidentFence {}
+
+static ASYNC_RESIDENT_FENCE: OnceLock<Mutex<Option<AsyncResidentFence>>> = OnceLock::new();
+
+fn async_resident_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("VICTORY_ASYNC_RESIDENT").ok();
+        parse_async_resident(val.as_deref())
+    })
+}
+
+fn shared_vram_cap_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let val = std::env::var("VICTORY_SHARED_VRAM_CAP_MB").ok();
+        parse_shared_vram_cap_mb(val.as_deref()) * MIB
+    })
+}
+
+pub fn shared_vram_pressured() -> bool {
+    SHARED_VRAM_SPILL.load(Ordering::Relaxed)
+}
+
+pub fn residency_stats() -> ResidencyStats {
+    let map = pageables().lock().unwrap_or_else(|e| e.into_inner());
+    let mut pinned_count = 0u64;
+    let mut evictable_count = 0u64;
+    let mut bake_protected_count = 0u64;
+    for entry in map.values() {
+        if entry.class == ResidencyClass::Pinned || entry.pin_count > 0 || entry.pinned {
+            pinned_count += 1;
+        } else {
+            evictable_count += 1;
+        }
+        if entry.bake_protected {
+            bake_protected_count += 1;
+        }
+    }
+    ResidencyStats {
+        evictions: VRAM_EVICTIONS.load(Ordering::Relaxed),
+        restores: VRAM_RESTORES.load(Ordering::Relaxed),
+        evicted_bytes: VRAM_EVICTED_BYTES.load(Ordering::Relaxed),
+        pinned_count,
+        evictable_count,
+        bake_protected_count,
+        budget_notifications: BUDGET_NOTIFICATIONS.load(Ordering::Relaxed),
+        async_make_resident_calls: ASYNC_MAKE_RESIDENT_CALLS.load(Ordering::Relaxed),
+        shared_vram_spill_active: SHARED_VRAM_SPILL.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn init_budget_watch(adapter: &IDXGIAdapter3) {
+    let _ = BUDGET_WATCH.get_or_init(|| {
+        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap_or(HANDLE::default());
+        let cookie = if !event.is_invalid() {
+            unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event) }.unwrap_or(0)
+        } else {
+            0
+        };
+        BudgetWatch {
+            event,
+            _cookie: cookie,
+        }
+    });
+}
+
+pub(crate) fn poll_budget_changed() -> bool {
+    let Some(watch) = BUDGET_WATCH.get() else {
+        return false;
+    };
+    if watch.event.is_invalid() {
+        return false;
+    }
+    let signaled = unsafe { WaitForSingleObject(watch.event, 0) } == WAIT_OBJECT_0;
+    if signaled {
+        BUDGET_NOTIFICATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    signaled
+}
+
+pub(crate) fn note_async_make_resident() {
+    ASYNC_MAKE_RESIDENT_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_bake_frame_active(frame: u64) {
+    ACTIVE_BAKE_FRAME.store(frame, Ordering::Relaxed);
+}
+
+pub(crate) fn is_bake_frame_active(frame: u64) -> bool {
+    ACTIVE_BAKE_FRAME.load(Ordering::Relaxed) == frame
+}
 
 fn pageables() -> &'static Mutex<HashMap<u64, PageableEntry>> {
     PAGEABLES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -308,9 +556,37 @@ fn vram_evict_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_EVICT").is_none_or(|v| v != "0"))
 }
 
-/// Registers a D3D12 pageable resource or heap for active VRAM residency tracking.
-pub(crate) fn register_pageable(id: u64, pageable: ID3D12Pageable, size_bytes: u64) {
+/// Registers a D3D12 pageable resource or heap for active VRAM residency tracking with classification.
+pub fn register_pageable_classified(
+    device: Option<&ID3D12Device>,
+    id: u64,
+    pageable: ID3D12Pageable,
+    size_bytes: u64,
+    class: ResidencyClass,
+    bake_protected: bool,
+) {
+    if let Some(dev) = device
+        && let Ok(dev1) = dev.cast::<ID3D12Device1>()
+    {
+        let priority: D3D12_RESIDENCY_PRIORITY = if class == ResidencyClass::Pinned || bake_protected {
+            D3D12_RESIDENCY_PRIORITY_HIGH
+        } else {
+            D3D12_RESIDENCY_PRIORITY_NORMAL
+        };
+        let objects = [Some(pageable.clone())];
+        let priorities = [priority];
+        if let Err(err) = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
+            tracing::debug!(?err, id, "SetResidencyPriority failed; ignoring");
+        }
+    }
+
     let now_ms = crate::host::coarse_ms();
+    let pin_count = if class == ResidencyClass::Pinned || bake_protected {
+        1
+    } else {
+        0
+    };
+    let pinned = pin_count > 0 || bake_protected;
     let mut map = pageables().lock().unwrap_or_else(|e| e.into_inner());
     map.insert(
         id,
@@ -320,18 +596,66 @@ pub(crate) fn register_pageable(id: u64, pageable: ID3D12Pageable, size_bytes: u
             size_bytes,
             evicted: false,
             evicting: false,
-            pinned: true,
+            pinned,
+            class,
+            pin_count,
+            bake_protected,
             last_submission: 0,
         },
     );
 }
 
-/// Updates whether a tracked pageable may be evicted and records its last GPU submission.
-pub(crate) fn set_pageable_evictable(id: u64, evictable: bool, last_submission: u64) {
+/// Registers a D3D12 pageable resource or heap for active VRAM residency tracking.
+pub fn register_pageable(id: u64, pageable: ID3D12Pageable, size_bytes: u64) {
+    register_pageable_classified(None, id, pageable, size_bytes, ResidencyClass::Pinned, false);
+}
+
+pub fn pin_bake_pageable(id: u64) {
     let now_ms = crate::host::coarse_ms();
     let mut map = pageables().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get_mut(&id) {
-        entry.pinned = !evictable;
+        entry.bake_protected = true;
+        entry.class = ResidencyClass::Pinned;
+        entry.pin_count = entry.pin_count.saturating_add(1);
+        entry.pinned = true;
+        entry.last_used_ms = now_ms;
+    }
+}
+
+pub fn unpin_bake_pageable(id: u64) {
+    let mut map = pageables().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(&id) {
+        entry.pin_count = entry.pin_count.saturating_sub(1);
+        if entry.pin_count == 0 {
+            entry.bake_protected = false;
+            entry.pinned = false;
+        }
+    }
+}
+
+pub fn is_bake_pinned(id: u64) -> bool {
+    let map = pageables().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&id).is_some_and(|e| e.bake_protected)
+}
+
+/// Updates whether a tracked pageable may be evicted and records its last GPU submission.
+pub fn set_pageable_evictable(id: u64, evictable: bool, last_submission: u64) {
+    let now_ms = crate::host::coarse_ms();
+    let mut map = pageables().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(&id) {
+        if evictable {
+            if !entry.bake_protected {
+                entry.class = ResidencyClass::Evictable;
+                entry.pin_count = 0;
+                entry.pinned = false;
+            }
+        } else {
+            entry.class = ResidencyClass::Pinned;
+            if entry.pin_count == 0 {
+                entry.pin_count = 1;
+            }
+            entry.pinned = true;
+        }
         entry.last_submission = last_submission;
         entry.last_used_ms = now_ms;
     }
@@ -339,11 +663,15 @@ pub(crate) fn set_pageable_evictable(id: u64, evictable: bool, last_submission: 
 
 /// Pins a tracked pageable so it cannot be evicted, returning whether it is currently evicted
 /// or has an in-flight eviction that requires `touch_and_ensure_resident`.
-pub(crate) fn pin_pageable(id: u64) -> bool {
+pub fn pin_pageable(id: u64) -> bool {
     let now_ms = crate::host::coarse_ms();
     let mut map = pageables().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get_mut(&id) {
         entry.pinned = true;
+        entry.class = ResidencyClass::Pinned;
+        if entry.pin_count == 0 {
+            entry.pin_count = 1;
+        }
         entry.last_used_ms = now_ms;
         entry.evicted || entry.evicting
     } else {
@@ -352,7 +680,7 @@ pub(crate) fn pin_pageable(id: u64) -> bool {
 }
 
 /// Removes a D3D12 pageable resource or heap from VRAM residency tracking.
-pub(crate) fn unregister_pageable(id: u64) {
+pub fn unregister_pageable(id: u64) {
     let mut map = pageables().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(removed) = map.remove(&id)
         && removed.evicted
@@ -363,8 +691,51 @@ pub(crate) fn unregister_pageable(id: u64) {
     }
 }
 
+fn enqueue_make_resident_async(device: &ID3D12Device, pageable: &ID3D12Pageable) -> Option<windows::core::Result<()>> {
+    if !async_resident_enabled() {
+        return None;
+    }
+    let dev3 = device.cast::<ID3D12Device3>().ok()?;
+    let lock = ASYNC_RESIDENT_FENCE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let fence: ID3D12Fence = match unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(f) => f,
+            Err(_) => return None,
+        };
+        let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+        *guard = Some(AsyncResidentFence {
+            fence,
+            event,
+            next_val: 0,
+        });
+    }
+    let state = guard.as_mut()?;
+    state.next_val = state.next_val.saturating_add(1);
+    let target_val = state.next_val;
+    let objects = [Some(pageable.clone())];
+    let res = unsafe {
+        dev3.EnqueueMakeResident(
+            D3D12_RESIDENCY_FLAG_NONE,
+            &objects,
+            &state.fence,
+            target_val,
+        )
+    };
+    if res.is_err() {
+        return None;
+    }
+    note_async_make_resident();
+    if unsafe { state.fence.GetCompletedValue() } < target_val {
+        if unsafe { state.fence.SetEventOnCompletion(target_val, state.event) }.is_ok() {
+            unsafe { WaitForSingleObject(state.event, INFINITE) };
+        }
+    }
+    Some(Ok(()))
+}
+
 /// Marks a tracked pageable as recently used and restores residency if it was evicted.
-pub(crate) fn touch_and_ensure_resident(device: &ID3D12Device, id: u64) -> windows::core::Result<()> {
+pub fn touch_and_ensure_resident(device: &ID3D12Device, id: u64) -> windows::core::Result<()> {
     let now_ms = crate::host::coarse_ms();
     let _gate = evict_residency_gate().lock().unwrap_or_else(|e| e.into_inner());
     let restore = {
@@ -373,15 +744,23 @@ pub(crate) fn touch_and_ensure_resident(device: &ID3D12Device, id: u64) -> windo
             return Ok(());
         };
         entry.pinned = true;
+        entry.class = ResidencyClass::Pinned;
+        if entry.pin_count == 0 {
+            entry.pin_count = 1;
+        }
         entry.last_used_ms = now_ms;
         entry.evicted.then(|| entry.pageable.clone())
     };
 
     if let Some(pageable) = restore {
-        // SAFETY: `pageable` is a live COM object cloned under the registry lock; calling
-        // `MakeResident` outside the lock avoids holding the mutex across a D3D12 driver call.
-        unsafe { device.MakeResident(&[Some(pageable)]) }?;
-        crate::host::mapped(device)?;
+        if let Some(Ok(())) = enqueue_make_resident_async(device, &pageable) {
+            crate::host::mapped(device)?;
+        } else {
+            // SAFETY: `pageable` is a live COM object cloned under the registry lock; calling
+            // `MakeResident` outside the lock avoids holding the mutex across a D3D12 driver call.
+            unsafe { device.MakeResident(&[Some(pageable)]) }?;
+            crate::host::mapped(device)?;
+        }
         let mut map = pageables().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(&id)
             && entry.evicted
@@ -396,49 +775,70 @@ pub(crate) fn touch_and_ensure_resident(device: &ID3D12Device, id: u64) -> windo
     Ok(())
 }
 
-/// Periodic VRAM residency sweep: evicts idle pageables when local VRAM usage exceeds budget thresholds.
-pub(crate) fn vram_tick(device: &ID3D12Device, video_mem: Option<[u64; 4]>, now_ms: u64) {
+/// Periodic VRAM residency sweep: evicts idle pageables when local or shared VRAM usage exceeds budget thresholds.
+pub fn vram_tick(device: &ID3D12Device, video_mem: Option<[u64; 4]>, now_ms: u64) {
     if !vram_evict_enabled() {
         return;
     }
     let Some(video_mem) = video_mem else {
         return;
     };
-    let (local_usage, local_budget) = decode_local_video_mem(video_mem);
+    let snap = decode_video_mem_full(video_mem);
+    let shared_cap = shared_vram_cap_bytes();
+    let budget_changed = poll_budget_changed();
 
     let was_evicting = VRAM_EVICTING.load(Ordering::Relaxed);
-    let action = vram_pressure_action(local_usage, local_budget, was_evicting);
+    let action = vram_pressure_action_v2(snap, was_evicting, shared_cap);
     VRAM_EVICTING.store(action == VramAction::Evict, Ordering::Relaxed);
-    if action != VramAction::Evict {
+
+    if shared_cap > 0 {
+        let was_spill = SHARED_VRAM_SPILL.load(Ordering::Relaxed);
+        let next_spill = if was_spill {
+            snap.shared_usage >= (shared_cap / 2)
+        } else {
+            snap.shared_usage >= shared_cap
+        };
+        SHARED_VRAM_SPILL.store(next_spill, Ordering::Relaxed);
+    }
+
+    if action != VramAction::Evict && !budget_changed {
         return;
     }
 
-    let target_cap = if local_budget <= 17 * GIB {
-        (local_budget / 100 * 72).min(11_000 * MIB)
+    let target_cap = if snap.local_budget <= 17 * GIB {
+        (snap.local_budget / 100 * 72).min(11_000 * MIB)
     } else {
-        local_budget / 100 * 72
+        snap.local_budget / 100 * 72
     };
-    let target_free = local_usage.saturating_sub(target_cap).max(256 * MIB);
+    let local_overage = snap.local_usage.saturating_sub(target_cap);
+    let shared_overage = if shared_cap > 0 {
+        snap.shared_usage.saturating_sub(shared_cap / 2)
+    } else {
+        0
+    };
+    let target_free = local_overage.max(shared_overage).max(256 * MIB);
     let (_, finished) = crate::host::submissions();
 
-    let snapshot: Vec<SafeEvictCandidate> = {
+    let snapshot: Vec<SafeEvictCandidateV2> = {
         let map = pageables().lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             return;
         }
         map.iter()
-            .map(|(&id, entry)| SafeEvictCandidate {
+            .map(|(&id, entry)| SafeEvictCandidateV2 {
                 id,
                 last_used_ms: entry.last_used_ms,
                 size_bytes: entry.size_bytes,
                 evicted: entry.evicted || entry.evicting,
-                pinned: entry.pinned,
+                class: entry.class,
+                pin_count: entry.pin_count,
+                bake_protected: entry.bake_protected,
                 last_submission: entry.last_submission,
             })
             .collect()
     };
 
-    let selected_ids = select_evict_candidates_safe(&snapshot, now_ms, 2_000, finished, target_free);
+    let selected_ids = select_evict_candidates_v2(&snapshot, now_ms, 2_000, finished, target_free);
     if selected_ids.is_empty() {
         return;
     }
@@ -452,6 +852,9 @@ pub(crate) fn vram_tick(device: &ID3D12Device, video_mem: Option<[u64; 4]>, now_
             if let Some(entry) = map.get_mut(&id)
                 && !entry.evicted
                 && !entry.evicting
+                && entry.class == ResidencyClass::Evictable
+                && entry.pin_count == 0
+                && !entry.bake_protected
                 && !entry.pinned
                 && entry.last_submission <= finished
             {
@@ -485,7 +888,7 @@ pub(crate) fn vram_tick(device: &ID3D12Device, video_mem: Option<[u64; 4]>, now_
                     if let Some(entry) = map.get_mut(&id) {
                         entry.evicting = false;
                         if !entry.evicted {
-                            if !entry.pinned {
+                            if !entry.pinned && entry.pin_count == 0 && !entry.bake_protected {
                                 entry.evicted = true;
                                 newly_evicted_bytes = newly_evicted_bytes.saturating_add(entry.size_bytes);
                                 newly_evicted_count += 1;
@@ -510,8 +913,9 @@ pub(crate) fn vram_tick(device: &ID3D12Device, video_mem: Option<[u64; 4]>, now_
                 evicted_mib = newly_evicted_bytes >> 20,
                 batch_mib = batch_bytes >> 20,
                 evicted_count = newly_evicted_count,
-                local_usage_mib = local_usage >> 20,
-                local_budget_mib = local_budget >> 20,
+                local_usage_mib = snap.local_usage >> 20,
+                local_budget_mib = snap.local_budget >> 20,
+                shared_usage_mib = snap.shared_usage >> 20,
                 "vram residency evicted idle pageables"
             );
         }
@@ -527,8 +931,8 @@ pub(crate) fn vram_tick(device: &ID3D12Device, video_mem: Option<[u64; 4]>, now_
             tracing::debug!(
                 ?err,
                 batch_mib = batch_bytes >> 20,
-                local_usage_mib = local_usage >> 20,
-                local_budget_mib = local_budget >> 20,
+                local_usage_mib = snap.local_usage >> 20,
+                local_budget_mib = snap.local_budget >> 20,
                 "vram residency Evict failed; keeping entries resident"
             );
         }

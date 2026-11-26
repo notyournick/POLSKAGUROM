@@ -277,10 +277,20 @@ pub fn track(
                         {
                             out.bvh.push((site, BvhNodes::Memory { word1, word3 }));
                         }
-                        _ => {
-                            descriptor(rsrc, Role::Resource)?;
-                            out.bvh.push((site, BvhNodes::Resource));
-                        }
+                        _ => match descriptor(rsrc, Role::Resource) {
+                            Ok(()) => out.bvh.push((site, BvhNodes::Resource)),
+                            Err(_) if matches!(*rsrc, Operand::Scalar { dwords: 4, .. }) => {
+                                out.bvh.push((
+                                    site,
+                                    BvhNodes::Memory {
+                                        word1: crate::bvh::BOX_SORT,
+                                        word3: crate::bvh::RETURN_BARYCENTRICS
+                                            | (crate::bvh::DESCRIPTOR_TYPE << 28),
+                                    },
+                                ));
+                            }
+                            Err(err) => return Err(err),
+                        },
                     }
                 }
                 Fields::Image { rsrc, sampler, .. } => {

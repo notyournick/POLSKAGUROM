@@ -59,7 +59,7 @@ pub mod pipeline;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
-mod pool;
+pub mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
@@ -69,7 +69,7 @@ pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
-mod residency;
+pub mod residency;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -98,12 +98,16 @@ pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+pub mod wc_ring;
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use shadow::parse_cpu_card_staging;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

@@ -105,11 +105,41 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
+enum MemoryBacking {
+    Owned {
+        buffer: ID3D12Resource,
+        data: usize,
+        size: u64,
+        is_gpu_upload: bool,
+    },
+    Ring(crate::wc_ring::RingReservation),
+}
+
 /// Memory a submission's sends come from, mapped.
-pub(super) struct Memory {
-    buffer: ID3D12Resource,
-    data: usize,
-    size: u64,
+pub(super) struct Memory(MemoryBacking);
+
+impl Memory {
+    fn resource(&self) -> &ID3D12Resource {
+        match &self.0 {
+            MemoryBacking::Owned { buffer, .. } => buffer,
+            MemoryBacking::Ring(res) => &res.resource,
+        }
+    }
+
+    fn base_offset(&self) -> u64 {
+        match &self.0 {
+            MemoryBacking::Owned { .. } => 0,
+            MemoryBacking::Ring(res) => res.offset,
+        }
+    }
+
+    fn gpu_va(&self) -> u64 {
+        match &self.0 {
+            // SAFETY: `buffer` is a valid D3D12 buffer resource.
+            MemoryBacking::Owned { buffer, .. } => unsafe { buffer.GetGPUVirtualAddress() },
+            MemoryBacking::Ring(res) => res.gpu_va,
+        }
+    }
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -117,6 +147,105 @@ unsafe impl Send for Memory {}
 
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+static CPU_STAGING: Mutex<crate::wc_ring::CpuCoalescedStaging> =
+    Mutex::new(crate::wc_ring::CpuCoalescedStaging::new());
+static RING: OnceLock<Option<Mutex<crate::wc_ring::GpuUploadRing>>> = OnceLock::new();
+static RING_CAPACITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn rebar_ring_enabled(host: &Host) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::wc_ring::parse_rebar_ring_enabled(
+            std::env::var("VICTORY_REBAR_RING").ok().as_deref(),
+            host.mapped_card_memory(),
+        )
+    })
+}
+
+fn init_ring(host: &Host) -> Option<Mutex<crate::wc_ring::GpuUploadRing>> {
+    let mb = crate::wc_ring::parse_rebar_ring_mb(
+        std::env::var("VICTORY_REBAR_RING_MB").ok().as_deref(),
+    );
+    let capacity = mb << 20;
+    let (resource, data, is_gpu_upload, pageable_id) = host.host_upload_ring_buffer(capacity, true)?;
+    name(&resource, || "victory: ReBAR WC upload ring".into());
+    // SAFETY: `data` is mapped for `capacity` bytes for the lifetime of `resource`.
+    let ring = unsafe {
+        crate::wc_ring::GpuUploadRing::from_resource(
+            resource,
+            data,
+            capacity,
+            is_gpu_upload,
+            pageable_id,
+        )
+    };
+    RING_CAPACITY.store(ring.capacity(), Ordering::Relaxed);
+    Some(Mutex::new(ring))
+}
+
+fn release_ring_lease(token: u64) {
+    if let Some(Some(ring)) = RING.get() {
+        let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+        guard.release_lease(token);
+    }
+}
+
+pub(crate) fn reclaim_ring(finished_submission: u64) {
+    if let Some(Some(ring)) = RING.get() {
+        let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reclaim(finished_submission);
+    }
+}
+
+pub(crate) fn trim_spare(pressured: bool) -> (usize, u64) {
+    let removed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if pressured {
+            std::mem::take(&mut *spare)
+        } else {
+            spare.sort_by_key(|m| std::cmp::Reverse(match &m.0 {
+                MemoryBacking::Owned { size, .. } => *size,
+                MemoryBacking::Ring(res) => res.size,
+            }));
+            let limit = kept();
+            let mut sum = spare
+                .iter()
+                .map(|m| match &m.0 {
+                    MemoryBacking::Owned { size, .. } => *size,
+                    MemoryBacking::Ring(res) => res.size,
+                })
+                .sum::<u64>();
+            let mut dropped = Vec::new();
+            while sum > limit && !spare.is_empty() {
+                let m = spare.remove(0);
+                let sz = match &m.0 {
+                    MemoryBacking::Owned { size, .. } => *size,
+                    MemoryBacking::Ring(res) => res.size,
+                };
+                sum = sum.saturating_sub(sz);
+                dropped.push(m);
+            }
+            dropped
+        }
+    };
+    let count = removed.len();
+    let mut freed_bytes = 0u64;
+    for m in removed {
+        if let MemoryBacking::Owned { size, is_gpu_upload, .. } = &m.0 {
+            freed_bytes += *size;
+            let kind = if *is_gpu_upload {
+                crate::mapped_owners::OwnerKind::GpuUploadBuffer
+            } else {
+                crate::mapped_owners::OwnerKind::UploadBuffer
+            };
+            crate::mapped_owners::record_free(kind, *size);
+        }
+        drop(m);
+    }
+    let mut staging = CPU_STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    staging.shrink_if_oversized(if pressured { 8 << 20 } else { 32 << 20 });
+    (count, freed_bytes)
+}
 
 pub(crate) fn parse_send_own_mb(env_val: Option<&str>, on_card: bool) -> u64 {
     env_val
@@ -147,7 +276,15 @@ fn on_card() -> bool {
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| match &m.0 {
+                MemoryBacking::Owned { size: s, .. } if *s >= size => Some((i, *s)),
+                _ => None,
+            })
+            .min_by_key(|&(_, s)| s)
+            .map(|(i, _)| i);
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
         }
@@ -156,25 +293,73 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
+    let (buffer, data, is_gpu_upload) = match mapped {
+        Some((buf, ptr)) => (buf, ptr, true),
+        None => {
+            let (buf, ptr) = host.upload_buffer(size)?;
+            (buf, ptr, false)
+        }
     };
     name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
+    Some(Memory(MemoryBacking::Owned {
         buffer,
         data: data as usize,
         size,
-    })
+        is_gpu_upload,
+    }))
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    if let MemoryBacking::Ring(ref res) = memory.0 {
+        let token = res.lease_token;
+        drop(memory);
+        if token != 0 {
+            release_ring_lease(token);
+        } else {
+            reclaim_ring(crate::host::submissions().1);
+        }
+        return;
+    }
+    let removed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| {
+            std::cmp::Reverse(match &m.0 {
+                MemoryBacking::Owned { size, .. } => *size,
+                MemoryBacking::Ring(res) => res.size,
+            })
+        });
+        let limit = kept();
+        let mut sum = spare
+            .iter()
+            .map(|m| match &m.0 {
+                MemoryBacking::Owned { size, .. } => *size,
+                MemoryBacking::Ring(res) => res.size,
+            })
+            .sum::<u64>();
+        let mut dropped = Vec::new();
+        while sum > limit && !spare.is_empty() {
+            let m = spare.remove(0);
+            let sz = match &m.0 {
+                MemoryBacking::Owned { size, .. } => *size,
+                MemoryBacking::Ring(res) => res.size,
+            };
+            sum = sum.saturating_sub(sz);
+            dropped.push(m);
+        }
+        dropped
+    };
+    for m in removed {
+        if let MemoryBacking::Owned { size, is_gpu_upload, .. } = &m.0 {
+            let kind = if *is_gpu_upload {
+                crate::mapped_owners::OwnerKind::GpuUploadBuffer
+            } else {
+                crate::mapped_owners::OwnerKind::UploadBuffer
+            };
+            crate::mapped_owners::record_free(kind, *size);
+        }
+        drop(m);
     }
 }
 
@@ -197,6 +382,52 @@ pub(super) struct Own {
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
+
+/// Gathers all long runs and short `[offset, word]` pairs into `dst_ptr` in parallel.
+fn gather_to_ptr(
+    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    copies: &[Copy],
+    dst_ptr: usize,
+) {
+    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    for ((shadow, ranges), copy) in dirty.iter().zip(copies) {
+        let from = shadow.card_data() as usize;
+        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, dst_ptr + to as usize, n)));
+        // (80,000 runs of some words a frame: in pieces of work.)
+        let mut to = dst_ptr + copy.pairs.0 as usize;
+        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
+            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+            if words > 0 {
+                work.push((from, ranges, to));
+                to += words * 8;
+            }
+        }
+    }
+    let one = |i: usize| {
+        let (from, ranges, to) = work[i];
+        let mut to = to as *mut [u32; 2];
+        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+            for offset in (a..b).step_by(4) {
+                // SAFETY: inside the copy's mapping (its CPU side, which
+                // the thread that asked, and waits, alone writes in these
+                // ranges) and inside the memory, which has room for every
+                // pair, a piece of work's behind the last one's.
+                unsafe {
+                    let word = ((from + offset) as *const u32).read_unaligned();
+                    to.write([offset as u32, word]);
+                    to = to.add(1);
+                }
+            }
+        }
+    };
+    crate::land::each_under(work.len(), &one);
+    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    crate::shadow::copy_all(moves);
+}
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -228,44 +459,49 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if total_words > 0 {
         pass(host)?;
     }
-    let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
+
+    if rebar_ring_enabled(host)
+        && let Some(ring_mutex) = RING.get_or_init(|| init_ring(host))
+        && at <= RING_CAPACITY.load(Ordering::Relaxed) / 2
+    {
+        let mut staging = CPU_STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        staging.clear();
+        let (_, buf) = staging.reserve_aligned(at as usize, 16);
+        gather_to_ptr(dirty, &copies, buf.as_mut_ptr() as usize);
+
+        let reservation = {
+            let mut ring = ring_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            ring.stage_copy_leased(staging.as_bytes(), 256)
+        };
+        if let Some(reservation) = reservation {
+            STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return Some(Own {
+                memory: Memory(MemoryBacking::Ring(reservation)),
+                copies,
+            });
         }
+
+        // Ring full: fall back to owned upload buffer and copy pre-gathered staging in one memcpy.
+        let memory = memory(host, at)?;
+        let mem_data = match &memory.0 {
+            MemoryBacking::Owned { data, .. } => *data,
+            MemoryBacking::Ring(_) => unreachable!(),
+        };
+        let bytes = staging.as_bytes();
+        // SAFETY: `mem_data` is mapped for at least `at == bytes.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem_data as *mut u8, bytes.len());
+        }
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return Some(Own { memory, copies });
     }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
-                }
-            }
-        }
+
+    let memory = memory(host, at)?;
+    let mem_data = match &memory.0 {
+        MemoryBacking::Owned { data, .. } => *data,
+        MemoryBacking::Ring(_) => unreachable!(),
     };
-    crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    gather_to_ptr(dirty, &copies, mem_data);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }
@@ -291,7 +527,15 @@ impl Own {
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe {
+                    list.CopyBufferRegion(
+                        &shadow.buffer,
+                        a as u64,
+                        self.memory.resource(),
+                        self.memory.base_offset() + from,
+                        n as u64,
+                    )
+                };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -318,7 +562,7 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, self.memory.gpu_va());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;

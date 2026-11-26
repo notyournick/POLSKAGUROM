@@ -1172,17 +1172,23 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
 }
 
 pub(super) fn host_max_wave() -> u32 {
-    #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
         return lanes;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
 thread_local! {
-    /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
+    /// A thread-local host wave size override (used by `with_host_max_wave`).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn with_host_max_wave<T>(lanes: u32, f: impl FnOnce() -> T) -> T {
+    let prev = TEST_HOST_WAVE.get();
+    TEST_HOST_WAVE.set(Some(lanes));
+    let res = f();
+    TEST_HOST_WAVE.set(prev);
+    res
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1448,8 +1454,6 @@ impl<'a> Lower<'a> {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
@@ -1492,8 +1496,13 @@ impl<'a> Lower<'a> {
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
-                                exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                let extra = 2 * group.div_ceil(64);
+                                if let Ok(total) = super::shader::check_lds_budget(s.lds_dwords, extra) {
+                                    exchange = Some((s.lds_dwords, group <= 32, all));
+                                    s.lds_dwords = total;
+                                } else {
+                                    s.lds_dwords = super::shader::MAX_HOST_LDS_DWORDS + 1;
+                                }
                             }
                         }
                     }
@@ -1539,8 +1548,12 @@ impl<'a> Lower<'a> {
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                if let Ok(total) = super::shader::check_lds_budget(s.lds_dwords, 1) {
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords = total;
+                } else {
+                    s.lds_dwords = super::shader::MAX_HOST_LDS_DWORDS + 1;
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -4972,11 +4985,6 @@ impl<'a> Lower<'a> {
             // host (it left through a branch, not a guard) is read as the
             // host gives it; the console reads 0.
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
-                // a console wave of 64 run as two host waves: the lane named
-                // may be in the other one
-                return Err("a lane permute across two host waves");
-            }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
             let o = self.s.m.i32(offset);
@@ -4995,6 +5003,43 @@ impl<'a> Lower<'a> {
             let r = self.read_lane(x, src);
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
+        if name == "ds_permute_b32" {
+            // Forward permute within the 32-lane host wave (RDNA2 intra-half):
+            // each lane L receives x from the highest-numbered active lane i
+            // whose dst_lane == L, or 0 if no active lane targets L.
+            self.cross_lane(false)?;
+            let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
+            let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
+            let o = self.s.m.i32(offset);
+            let at = self.s.m.bin(c, Bin::Add, at, o);
+            let two = self.s.m.i32(2);
+            let dst_lane = self.s.m.bin(c, Bin::LShr, at, two);
+            let last = self.s.m.i32(self.wave() - 1);
+            let dst_lane = self.s.m.bin(c, Bin::And, dst_lane, last);
+            let my_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[]);
+            let zero = self.s.m.i32(0);
+            let active_u32 = match guard {
+                Some(g) => {
+                    let one = self.s.m.i32(1);
+                    self.s.m.select(c, g, one, zero)
+                }
+                None => self.s.m.i32(1),
+            };
+            let mut acc = zero;
+            for i in 0..self.wave() {
+                let idx = self.s.m.i32(i);
+                let cand_dst = self.read_lane(dst_lane, idx);
+                let cand_val = self.read_lane(x, idx);
+                let cand_act = self.read_lane(active_u32, idx);
+                let act_ok = self.s.m.cmp(c, pred::NE, cand_act, zero);
+                let dst_ok = self.s.m.cmp(c, pred::EQ, cand_dst, my_lane);
+                let hit = self.s.m.bin(c, Bin::And, act_ok, dst_ok);
+                acc = self.s.m.select(c, hit, cand_val, acc);
+            }
+            let reg = dst_reg.ok_or("a permute result")?;
+            self.write(inst, Reg::V(reg), acc, guard);
             return Ok(());
         }
         if self.s.lds_dwords == 0 {
@@ -8766,7 +8811,9 @@ impl<'a> Lower<'a> {
                     }
                     if self.exchange.as_ref().is_some_and(|e| e.1) {
                         // a group of 32 or fewer: the lane is in this host wave
-                        let r = self.read_lane(a, lane);
+                        let k31 = self.s.m.i32(31);
+                        let masked = self.s.m.bin(self.cur, Bin::And, lane, k31);
+                        let r = self.read_lane(a, masked);
                         return int(self, r);
                     }
                     // the lane that holds it may be in the other host wave: it gives it through LDS
@@ -8775,6 +8822,8 @@ impl<'a> Lower<'a> {
                         return Err("a lane read where not every lane runs");
                     }
                     let cl = self.console_lane();
+                    let k63 = self.s.m.i32(63);
+                    let lane = self.s.m.bin(self.cur, Bin::And, lane, k63);
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
                     let k = self.exchange_pair(slot);
                     let at = self.begin_guarded(Some(is));
@@ -8789,6 +8838,8 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     return int(self, r);
                 }
+                let kmask = self.s.m.i32(self.wave() - 1);
+                let lane = self.s.m.bin(self.cur, Bin::And, lane, kmask);
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
@@ -8806,10 +8857,21 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
+                let mask = if self.local && self.local_any {
+                    31
+                } else if self.x.native.wave64 {
+                    63
+                } else {
+                    31
+                };
+                let kmask = self.s.m.i32(mask);
+                let lane = self.s.m.bin(c, Bin::And, lane, kmask);
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                // v_writelane_b32 ignores EXEC on RDNA2 (compilers spill SGPRs into inactive lanes).
+                self.write(inst, Reg::V(reg), r, None);
+                Ok(())
             }
             "v_readfirstlane_b32"
                 if inst

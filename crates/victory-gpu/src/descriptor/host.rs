@@ -2826,11 +2826,22 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+        let to_clear: Vec<u32> = if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            let indices: Vec<u32> = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, taken)| taken.then_some(first + offset as u32))
+                .collect();
+            self.free.fetch_add(indices.len() as u32, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+            indices
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        for index in to_clear {
+            self.keep(index, None);
         }
     }
 

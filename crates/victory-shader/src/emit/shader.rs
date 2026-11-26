@@ -43,6 +43,21 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// Maximum host D3D12 thread-group shared memory (TGSM) in dwords (32 KiB).
+pub const MAX_HOST_LDS_DWORDS: u32 = 8192;
+
+/// Validates that `base_dwords + extra_dwords` fits within the 32 KiB host TGSM limit.
+pub fn check_lds_budget(base_dwords: u32, extra_dwords: u32) -> Result<u32, &'static str> {
+    if base_dwords > MAX_HOST_LDS_DWORDS {
+        return Err("LDS exceeds 32 KiB host TGSM limit");
+    }
+    let total = base_dwords.checked_add(extra_dwords);
+    if total.is_none_or(|t| t > MAX_HOST_LDS_DWORDS) {
+        return Err("wave32 LDS exchange exceeds 32 KiB host TGSM limit");
+    }
+    Ok(total.unwrap())
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -528,6 +543,35 @@ impl Shader {
             self.t.i32,
             185,
             &[rq],
+        )
+    }
+
+    pub(crate) fn rq_candidate_geometry_index(&mut self, block: usize, rq: V) -> V {
+        self.op(
+            block,
+            "rayQuery_StateScalar.i32",
+            Attr::ReadOnly,
+            self.t.i32,
+            203,
+            &[rq],
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn rq_candidate_triangle_barycentrics(
+        &mut self,
+        block: usize,
+        rq: V,
+        component: u8,
+    ) -> V {
+        let comp = self.m.i8(component);
+        self.op(
+            block,
+            "rayQuery_StateVector.f32",
+            Attr::ReadOnly,
+            self.t.f32,
+            193,
+            &[rq, comp],
         )
     }
 

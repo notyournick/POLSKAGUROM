@@ -356,6 +356,46 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// methods can be written.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotBlobRef {
+    pub ptr_word_idx: usize,
+    pub ptr: u64,
+    pub size: u64,
+    pub magic_fourcc: Option<[u8; 4]>,
+    pub is_dxbc: bool,
+}
+
+pub fn classify_blob_magic(head: &[u8]) -> (Option<[u8; 4]>, bool) {
+    if head.len() < 4 {
+        return (None, false);
+    }
+    let fourcc = [head[0], head[1], head[2], head[3]];
+    (Some(fourcc), &fourcc == b"DXBC")
+}
+
+pub fn parse_slot_blob_refs(slot: usize, words: &[u64]) -> Vec<SlotBlobRef> {
+    let pairs: &[(usize, usize)] = match slot {
+        0x1c8 => &[(1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12)],
+        0x218 => &[(1, 2), (3, 4), (5, 6), (7, 8)],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for &(p_i, s_i) in pairs {
+        if let (Some(&ptr), Some(&size)) = (words.get(p_i), words.get(s_i)) {
+            if ptr >= 0x10000 && size > 0 && size <= 64 * 1024 * 1024 {
+                out.push(SlotBlobRef {
+                    ptr_word_idx: p_i,
+                    ptr,
+                    size,
+                    magic_fourcc: None,
+                    is_dxbc: false,
+                });
+            }
+        }
+    }
+    out
+}
+
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -369,7 +409,10 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
+    let dump_unknown = std::env::var_os("VICTORY_DUMP_UNKNOWN_PSO").is_some_and(|v| v == "1");
+    let want_probe = calls <= 4 || (dump_unknown && calls <= 16);
+    let want_warn = calls <= 4 || calls.is_power_of_two();
+    if want_warn || want_probe {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
         #[cfg(windows)]
@@ -385,16 +428,63 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
-            calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
-        );
+        if want_warn {
+            let first = description
+                .as_ref()
+                .and_then(|w| words(w[0] as usize));
+            tracing::warn!(
+                slot = format_args!("{:#x}", SLOT),
+                calls,
+                description = format_args!("{description:x?}"),
+                first_points_at = format_args!("{first:x?}"),
+                "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            );
+        }
+        if want_probe {
+            if let Some(ref desc_words) = description {
+                let blobs = parse_slot_blob_refs(SLOT, desc_words);
+                if !blobs.is_empty() {
+                    let mut summary = String::new();
+                    for (i, blob) in blobs.iter().enumerate() {
+                        if i > 0 {
+                            summary.push_str("; ");
+                        }
+                        let mut head = [0u8; 16];
+                        #[cfg(windows)]
+                        let ok = crate::host::read_into(blob.ptr as *const u8, &mut head);
+                        #[cfg(not(windows))]
+                        let ok = false;
+                        if ok {
+                            let (_, is_dxbc) = classify_blob_magic(&head);
+                            let hex: String = head.iter().map(|b| format!("{b:02x}")).collect();
+                            let ascii: String = head
+                                .iter()
+                                .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
+                                .collect();
+                            use std::fmt::Write;
+                            let _ = write!(
+                                summary,
+                                "idx={} ptr={:#x} size={} is_dxbc={} hex={} ascii=\"{}\"",
+                                blob.ptr_word_idx, blob.ptr, blob.size, is_dxbc, hex, ascii
+                            );
+                        } else {
+                            use std::fmt::Write;
+                            let _ = write!(
+                                summary,
+                                "idx={} ptr={:#x} size={} read=failed",
+                                blob.ptr_word_idx, blob.ptr, blob.size
+                            );
+                        }
+                    }
+                    tracing::warn!(
+                        slot = format_args!("{:#x}", SLOT),
+                        calls,
+                        blobs = %summary,
+                        "unknown pipeline slot blob headers"
+                    );
+                }
+            }
+        }
     }
     E_NOTIMPL
 }

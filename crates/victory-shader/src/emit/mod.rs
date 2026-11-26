@@ -92,6 +92,7 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+pub use lower::intersect::{dxr_hoist_skipped_count, dxr_hw_enabled, is_rcp_redundant_for_rayquery};
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -123,10 +124,13 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    MAX_HOST_LDS_DWORDS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS,
+    USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    check_lds_budget, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+pub use wave::{mask_lane_index, mbcnt_mask_for_lane, rdna2_permute_lane};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -436,6 +440,23 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// Lowers a [`NativeProgram`] for a specific host wave size (`32` or `64`)
+/// without mutating global environment variables.
+pub fn lower_program_for_host_wave(
+    native: &crate::NativeProgram,
+    host_max_wave: u32,
+) -> Result<(HostShader, Option<u32>), crate::ShaderError> {
+    lower::with_host_max_wave(host_max_wave, || {
+        let p = crate::spill::build(native)?;
+        let st = structure::structure(&p)?;
+        let io = io::raise(&p, native)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let empty_dxbc = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
+        let c = Container::parse(empty_dxbc)?;
+        emit_program(&c, native, &p, &st, &io, &res)
+    })
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -547,13 +568,21 @@ pub fn emit(
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
-        // Both archived kernels use one logical wave per group and have
-        // validated wave32 PSOs on RTX. Explicit policy wins.
+        // These kernels use one logical wave per group and have validated Wave32
+        // PSOs on RTX. Keep the fallback limited to the verified DXBC digests.
         let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
             && matches!(
-                c.digest,
-                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
-                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
+                u128::from_be_bytes(c.digest),
+                0x581dab2c_d8bcf22e_5c964b98_e90348d1
+                    | 0x2431bbe7_dc154ad7_59d20bc9_54829c1c
+                    // GpuParticleEmit: skinned model and attach mesh.
+                    | 0x277f659e_06f02ba2_685aff1d_0df03f5e
+                    | 0xb30a8c4e_e58b4088_8561d52b_15a80ae2
+                    // Water transmission: tiled, local lights, submerged, and portals.
+                    | 0x24126c14_dc7619b0_82ef5712_96038890
+                    | 0x7099a57f_ded14261_3b44f410_463d6be6
+                    | 0xf1f161e4_7eefa364_691839fd_7206ccf6
+                    | 0x4fa58320_d761bf55_8120f92c_19d384aa
             );
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host

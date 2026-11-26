@@ -16,6 +16,31 @@ use std::collections::HashMap;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
 
+/// Computes the RDNA2 intra-half permute lane for `ds_bpermute_b32` / `ds_permute_b32`.
+pub fn rdna2_permute_lane(console_lane: u32, addr: u32, offset: u32, wave_size: u32) -> u32 {
+    let lane = (addr.wrapping_add(offset) >> 2) & 31;
+    if wave_size == 64 {
+        (console_lane & 32) | lane
+    } else {
+        lane
+    }
+}
+
+/// Masks a dynamic lane index to 6 bits (Wave64) or 5 bits (Wave32).
+pub fn mask_lane_index(lane: u32, wave64: bool) -> u32 {
+    lane & if wave64 { 63 } else { 31 }
+}
+
+/// Returns the 32-bit `v_mbcnt_{lo,hi}_u32_b32` mask for `lane` in a 64-lane wave.
+pub fn mbcnt_mask_for_lane(lane: u32, hi: bool) -> u32 {
+    let below = if hi { lane.saturating_sub(32) } else { lane };
+    if below >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << below) - 1
+    }
+}
+
 /// An associative operation and its identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
