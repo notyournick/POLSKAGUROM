@@ -336,6 +336,7 @@ struct CopyArgs<'a> {
     layout: &'a Layout,
     mip: u32,
     slice: u32,
+    offset: usize,
     tiled: usize,
     linear: usize,
 }
@@ -346,21 +347,46 @@ fn copy_args(
     subresource: u32,
     row: u32,
     depth: u32,
-) -> Option<CopyArgs<'_>> {
-    let p = c.texture.planes.get(plane as usize)?;
-    let l = &p.layout;
+) -> Result<CopyArgs<'_>, Error> {
+    if c.mips == 0 {
+        return Err(Error::Invalid);
+    }
+    let p = c.texture.planes.get(plane as usize).ok_or(Error::Invalid)?;
+    let layout = &p.layout;
     let (mip, slice) = (subresource % c.mips, subresource / c.mips);
-    let m = l.mips.get(mip as usize)?;
-    let bytes = m.width as usize * l.desc.element_bytes as usize;
-    let depths = l.subresource_depth(mip) as usize;
-    let linear = (depths - 1) * depth as usize + (m.height as usize - 1) * row as usize + bytes;
-    Some(CopyArgs {
-        layout: l,
-        mip,
-        slice,
-        tiled: (p.offset + l.size) as usize,
-        linear,
-    })
+    if !layout.addressable() {
+        return Err(Error::Unsupported);
+    }
+    if (layout.desc.dimension == Dimension::Tex3d && slice != 0) || slice >= layout.slices {
+        return Err(Error::Invalid);
+    }
+    let level = layout.mips.get(mip as usize).ok_or(Error::Invalid)?;
+    let row = row as usize;
+    let depth = depth as usize;
+    let row_bytes = (level.width as usize)
+        .checked_mul(layout.desc.element_bytes as usize)
+        .ok_or(Error::Invalid)?;
+    if row < row_bytes {
+        return Err(Error::Invalid);
+    }
+    let last_row = (level.height as usize).checked_sub(1).ok_or(Error::Invalid)?;
+    let slice_bytes = last_row.checked_mul(row)
+        .and_then(|offset| offset.checked_add(row_bytes)).ok_or(Error::Invalid)?;
+    let last_slice = (layout.subresource_depth(mip) as usize)
+        .checked_sub(1).ok_or(Error::Invalid)?;
+    if last_slice != 0 && depth < slice_bytes {
+        return Err(Error::Invalid);
+    }
+    let linear = last_slice.checked_mul(depth)
+        .and_then(|offset| offset.checked_add(slice_bytes)).ok_or(Error::Invalid)?;
+    let offset = usize::try_from(p.offset).map_err(|_| Error::Invalid)?;
+    let tiled = usize::try_from(layout.size).map_err(|_| Error::Invalid)?;
+    if linear > isize::MAX as usize
+        || offset.checked_add(tiled).is_none_or(|end| end > isize::MAX as usize)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(CopyArgs { layout, mip, slice, offset, tiled, linear })
 }
 
 fn result(r: Result<(), Error>) -> HRESULT {
@@ -382,17 +408,17 @@ extern "system" fn copy_into(
     depth: u32,
 ) -> HRESULT {
     let c = computer(this);
-    let Some(a) = copy_args(c, plane, subresource, row, depth) else {
-        return E_INVALIDARG;
-    };
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
-    let offset = c.texture.planes[plane as usize].offset as usize;
+    let a = match copy_args(c, plane, subresource, row, depth) {
+        Ok(args) => args,
+        Err(error) => return result(Err(error)),
+    };
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
-            std::slice::from_raw_parts_mut(tiled.add(offset), a.tiled - offset),
+            std::slice::from_raw_parts_mut(tiled.add(a.offset), a.tiled),
             std::slice::from_raw_parts(linear, a.linear),
         )
     };
@@ -419,17 +445,17 @@ extern "system" fn copy_from(
     depth: u32,
 ) -> HRESULT {
     let c = computer(this);
-    let Some(a) = copy_args(c, plane, subresource, row, depth) else {
-        return E_INVALIDARG;
-    };
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
-    let offset = c.texture.planes[plane as usize].offset as usize;
+    let a = match copy_args(c, plane, subresource, row, depth) {
+        Ok(args) => args,
+        Err(error) => return result(Err(error)),
+    };
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
-            std::slice::from_raw_parts(tiled.add(offset), a.tiled - offset),
+            std::slice::from_raw_parts(tiled.add(a.offset), a.tiled),
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
@@ -669,6 +695,16 @@ mod tests {
         d.dimension = TEXTURE_1D;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x100);
+    }
+
+    #[test]
+    fn copy_rejects_out_of_range_subresources_and_short_rows() {
+        let object = create(&desc(32, 4, 1, 28, 0x100));
+        let computer = computer(object);
+        assert!(matches!(copy_args(computer, 0, 1, 128, 0), Err(Error::Invalid)));
+        assert!(matches!(copy_args(computer, 0, 0, 127, 0), Err(Error::Invalid)));
+        assert_eq!(copy_args(computer, 0, 0, 128, 0).ok().map(|args| args.linear), Some(512));
+        slot::<extern "system" fn(This) -> u32>(object, 1)(object);
     }
 
     /// The title's calls: layout, then a copy in and out of each mip.
