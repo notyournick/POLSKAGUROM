@@ -147,6 +147,20 @@ impl<'a> Lower<'a> {
             x.push(self.i32_of(v)?);
         }
         let pointer = x[0];
+        if crate::emit::probe_rays() {
+            let c = self.cur;
+            let kind_mask = self.s.m.i32(6);
+            let box_kind = self.s.m.i32(4);
+            let kind = self.s.m.bin(c, Bin::And, pointer, kind_mask);
+            let is_box = self.s.m.cmp(c, pred::EQ, kind, box_kind);
+            let no_child = self.s.m.i32(bvh::NONE);
+            for (index, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let result = self.s.m.select(c, is_box, no_child, miss);
+                self.write(inst, Reg::V(dst + index as u8), result, guard);
+            }
+            return Ok(());
+        }
         let pointer_high = wide.then(|| x[1]);
         let operands = &x[1 + usize::from(wide)..];
         // Extent and origin stay float32. A16 packs the six direction and

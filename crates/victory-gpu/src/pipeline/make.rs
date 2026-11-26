@@ -90,7 +90,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
             tracing::info!("rtgi: CS_ScreenProbes_ActivateRays enabled (not left_out)");
         });
     }
-    if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
+    if skip_activate && !victory_shader::emit::probe_rays() && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
     None
