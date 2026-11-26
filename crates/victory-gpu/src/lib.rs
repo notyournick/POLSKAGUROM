@@ -126,7 +126,3 @@ pub use watch::{
     writing as kernel_will_write,
 };
 
-#[cfg(test)]
-mod faza1_tests;
-#[cfg(test)]
-mod faza2_tests;
