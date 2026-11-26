@@ -37,6 +37,12 @@
   [switch]$Integrated,
   [ValidateSet('0','1')][string]$LevelsOnDemand,
   [ValidateSet('0','1','turns')][string]$CardAwake,
+  [ValidateSet('off','verify','on')][string]$TableMemo,
+  [ValidateSet('off','on')][string]$PartialDelta,
+  [ValidateSet('off','on')][string]$ExactTextureAlias,
+  [switch]$ProbeRays,
+  [switch]$NanGuard,
+  [ValidateRange(-1,2500)][int]$StagingRestMs = -1,
   [switch]$PrepareOnly,
   [switch]$WarmShadersOnly
 )
@@ -97,6 +103,19 @@ $env:VICTORY_SHOW_AFTER         = "1"
 $env:VICTORY_LEVELS_ON_DEMAND   = if ($LevelsOnDemand) { $LevelsOnDemand } elseif ($Integrated) { "0" } else { "1" }
 $env:VICTORY_CARD_BUFFERS_MIN_KB = "64"
 $env:VICTORY_D3D12_DRED         = "light"
+
+# Explicit component switches allow one-at-a-time follow-up runs.
+if (!$TableMemo -and $Integrated) { $TableMemo = 'verify' }
+$env:VICTORY_TABLE_MEMO = switch ($TableMemo) {
+  'on'     { '1' }
+  'verify' { 'verify' }
+  default  { '0' }
+}
+$env:VICTORY_PARTIAL_DELTA = if ($PartialDelta -eq 'on' -or (!$PartialDelta -and $Integrated)) { '1' } else { '0' }
+$env:VICTORY_LIST_ALIAS_EXACT = if ($ExactTextureAlias -eq 'on' -or (!$ExactTextureAlias -and $Integrated)) { '1' } else { '0' }
+if ($ProbeRays) { $env:VICTORY_PROBE_RAYS = '1' }
+if ($NanGuard) { $env:VICTORY_NAN_GUARD = '1' }
+if ($StagingRestMs -ge 0) { $env:VICTORY_STAGING_REST_MS = "$StagingRestMs" }
 
 if ($Preset -eq 'safe') {
   $env:VICTORY_UNDER_WIDE = "0"
@@ -224,6 +243,7 @@ if ($PrepareOnly) {
   Write-Host "Cache: $env:VICTORY_CACHE_DIR"
   Write-Host "Data: $env:VICTORY_DATA_DIR"
   Write-Host "LevelsOnDemand=$env:VICTORY_LEVELS_ON_DEMAND | CardAwake=$env:VICTORY_CARD_AWAKE"
+  Write-Host "TableMemo=$env:VICTORY_TABLE_MEMO | PartialDelta=$env:VICTORY_PARTIAL_DELTA | ExactTextureAlias=$env:VICTORY_LIST_ALIAS_EXACT"
   & $exe --version
   exit $LASTEXITCODE
 }
