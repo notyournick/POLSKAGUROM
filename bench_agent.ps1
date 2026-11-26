@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$GameDir = "F:\Gry\GTA6.Xbox.v1.0.2.1-CYBERLEEK",
   [ValidateSet('pareto', 'safe', 'raytracing')][string]$Preset = "pareto",
   [int]$WideThreads = 8,
@@ -30,7 +30,8 @@ param(
 [System.Threading.Thread]::CurrentThread.CurrentUICulture = [System.Globalization.CultureInfo]::InvariantCulture
 
 $ErrorActionPreference = 'Continue'
-$root = "F:\Gry\Nowy folder\cool_fox"
+$root = $PSScriptRoot
+$testData = "$root-data"
 $game = Join-Path $GameDir "game_scarlett_master.exe"
 $exe  = if ($DiagBuild) {
   "$root\target\diag\victory.exe"
@@ -106,7 +107,8 @@ $env:RUST_BACKTRACE              = "1"
 $env:VICTORY_LOG                 = "info"
 $env:VICTORY_WIDE_THREADS        = "$WideThreads"
 $env:VICTORY_GAME_DIR            = $GameDir
-$env:VICTORY_CACHE_DIR           = if ($CacheDir) { $CacheDir } else { Join-Path $env:LOCALAPPDATA "VIctory\cache-pareto" }
+$env:VICTORY_CACHE_DIR           = if ($CacheDir) { $CacheDir } else { Join-Path $testData "cache-pareto" }
+$env:VICTORY_DATA_DIR            = Join-Path $testData "saves"
 $env:VICTORY_AMBIENT             = "$Ambient"
 if ($AmbientAir -and $AmbientAir -ne "0") { $env:VICTORY_AMBIENT_AIR = "$AmbientAir" }
 $env:VICTORY_TEXTURE_NO_WAIT     = "1"

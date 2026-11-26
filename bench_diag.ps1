@@ -42,6 +42,7 @@
   [ValidateSet('off','on')][string]$ExactTextureAlias,
   [switch]$ProbeRays,
   [switch]$NanGuard,
+  [switch]$TargetVariants,
   [ValidateRange(-1,2500)][int]$StagingRestMs = -1,
   [switch]$PrepareOnly,
   [switch]$WarmShadersOnly
@@ -115,6 +116,7 @@ $env:VICTORY_PARTIAL_DELTA = if ($PartialDelta -eq 'on' -or (!$PartialDelta -and
 $env:VICTORY_LIST_ALIAS_EXACT = if ($ExactTextureAlias -eq 'on' -or (!$ExactTextureAlias -and $Integrated)) { '1' } else { '0' }
 if ($ProbeRays) { $env:VICTORY_PROBE_RAYS = '1' }
 if ($NanGuard) { $env:VICTORY_NAN_GUARD = '1' }
+if ($TargetVariants) { $env:VICTORY_TARGET_VARIANTS = '1' }
 if ($StagingRestMs -ge 0) { $env:VICTORY_STAGING_REST_MS = "$StagingRestMs" }
 
 if ($Preset -eq 'safe') {
@@ -338,6 +340,7 @@ Add-Line "======================================================================
 Add-Line "Start:       $($runStart.ToString('yyyy-MM-dd HH:mm:ss'))"
 Add-Line "End:         $($runEnd.ToString('yyyy-MM-dd HH:mm:ss')) (${duration}s)"
 Add-Line "Binary:      $exe"
+Add-Line "Binary SHA256: $((Get-FileHash -LiteralPath $exe).Hash)"
 Add-Line "Preset:      $Preset | Build=$buildTag | Ambient=$Ambient | Air=$AmbientAir"
 $optiState = if ($OptiScaler) { "ON ($Upscaler, FrameGen=$($FrameGen.IsPresent))" } else { "OFF" }
 Add-Line "OptiScaler:  $optiState"
