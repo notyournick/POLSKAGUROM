@@ -802,11 +802,6 @@ extern "system" fn register_device(
         callback,
         enumerating: enumeration != 0 && enumeration != ASYNC_ENUMERATION,
     };
-    // Publish the token before the callback becomes visible to polling.
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(registration.token) };
-    }
     let mut found = Vec::new();
     {
         let mut state = hub.state();
@@ -823,6 +818,11 @@ extern "system" fn register_device(
             devices = found.len(),
             "input device callback"
         );
+        // Publish the token before the callback becomes visible to polling.
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(registration.token) };
+        }
         state.callbacks.push(registration);
         if enumeration == ASYNC_ENUMERATION {
             state.pending.append(&mut found);

@@ -3767,7 +3767,11 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            self.prepare_srv(list, handle, u.kind, &view);
+            if (handle - heap.start) % 32 == 0 {
+                self.prepare_srv(list, handle, u.kind, &view);
+            } else if readable(list, u.kind, &view) {
+                self.after_external(list);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
