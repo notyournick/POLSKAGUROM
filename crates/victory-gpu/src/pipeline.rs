@@ -609,6 +609,21 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     pso
 }
 
+#[cfg(windows)]
+pub(crate) use make::target_variants;
+
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for<'a>(this: This, formats: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
+    if this.is_null() || !target_variants() {
+        return host_pipeline(this);
+    }
+    let result = make::ready_for_targets(&pipeline(this).host, formats);
+    if result.is_none() {
+        record_release_drop(this);
+    }
+    result
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
