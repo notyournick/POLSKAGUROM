@@ -2347,6 +2347,7 @@ impl HostTexture {
 #[cfg(windows)]
 impl Drop for HostTexture {
     fn drop(&mut self) {
+        crate::texture::delta::forget(self.serial);
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
