@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$GameDir = "F:\Gry\GTA6.Xbox.v1.0.2.1-CYBERLEEK",
   [ValidateSet('pareto', 'safe', 'raytracing')][string]$Preset = "pareto",
   [int]$WideThreads = 8,
@@ -33,11 +33,17 @@ param(
   [int]$ListPoolMB = 0,
   [int]$SharedVramCapMB = 0,
   [string]$AsyncResident = "",
-  [int]$RipeBlocks = -1
+  [int]$RipeBlocks = -1,
+  [switch]$Integrated,
+  [ValidateSet('0','1')][string]$LevelsOnDemand,
+  [ValidateSet('0','1','turns')][string]$CardAwake,
+  [switch]$PrepareOnly,
+  [switch]$WarmShadersOnly
 )
 
 $ErrorActionPreference = 'Continue'
-$root = "F:\Gry\Nowy folder\cool_fox"
+$root = $PSScriptRoot
+$testData = "$root-data"
 $game = Join-Path $GameDir "game_scarlett_master.exe"
 $exe  = if ($DiagBuild) {
   "$root\target\diag\victory.exe"
@@ -72,7 +78,8 @@ $env:RUST_BACKTRACE             = "1"
 $env:VICTORY_LOG                = "info"
 $env:VICTORY_WIDE_THREADS       = "$WideThreads"
 $env:VICTORY_GAME_DIR           = $GameDir
-$env:VICTORY_CACHE_DIR          = if ($CacheDir) { $CacheDir } else { Join-Path $env:LOCALAPPDATA "VIctory\cache-pareto" }
+$env:VICTORY_CACHE_DIR          = if ($CacheDir) { $CacheDir } else { Join-Path $testData "cache-pareto" }
+$env:VICTORY_DATA_DIR           = Join-Path $testData "saves"
 $env:VICTORY_AMBIENT            = "$Ambient"
 if ($AmbientAir -and $AmbientAir -ne "0") { $env:VICTORY_AMBIENT_AIR = "$AmbientAir" }
 $env:VICTORY_TEXTURE_NO_WAIT    = "1"
@@ -85,9 +92,9 @@ $env:VICTORY_RELAY_COPY         = "1"
 $env:VICTORY_CARD_STEPS         = "2"
 $env:VICTORY_INDIRECT_BATCH     = "2"
 $env:VICTORY_MAP_THREADS        = "1"
-$env:VICTORY_CARD_AWAKE         = "1"
+$env:VICTORY_CARD_AWAKE         = if ($CardAwake) { $CardAwake } elseif ($Integrated) { "0" } else { "1" }
 $env:VICTORY_SHOW_AFTER         = "1"
-$env:VICTORY_LEVELS_ON_DEMAND   = "1"
+$env:VICTORY_LEVELS_ON_DEMAND   = if ($LevelsOnDemand) { $LevelsOnDemand } elseif ($Integrated) { "0" } else { "1" }
 $env:VICTORY_CARD_BUFFERS_MIN_KB = "64"
 $env:VICTORY_D3D12_DRED         = "light"
 
@@ -206,7 +213,22 @@ if (-not $NoFsrRedirect) {
   Write-Host "Tryb Series S | NoFsrRedirect (bez VICTORY_FSR_DLL)" -ForegroundColor Yellow
 }
 
-Write-Host "Fork: cool_fox | Preset=$Preset | Build=$buildTag | Ambient=$Ambient" -ForegroundColor Cyan
+if ($WarmShadersOnly) {
+  $archive = Join-Path $GameDir 'shaders.rpf'
+  if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { Write-Error "Shader archive missing: $archive"; exit 1 }
+  $workerCount = [Math]::Max(1, $WideThreads)
+  & $exe shaders --jobs $workerCount $archive
+  exit $LASTEXITCODE
+}
+if ($PrepareOnly) {
+  Write-Host "Cache: $env:VICTORY_CACHE_DIR"
+  Write-Host "Data: $env:VICTORY_DATA_DIR"
+  Write-Host "LevelsOnDemand=$env:VICTORY_LEVELS_ON_DEMAND | CardAwake=$env:VICTORY_CARD_AWAKE"
+  & $exe --version
+  exit $LASTEXITCODE
+}
+
+Write-Host "Fork: cool_fox-integration | Preset=$Preset | Build=$buildTag | Ambient=$Ambient" -ForegroundColor Cyan
 Write-Host "Raport: $report" -ForegroundColor Cyan
 
 # 4. Uruchomienie procesu z rownoleglym probkowaniem RAM / VRAM / GPU co 2s
@@ -291,7 +313,7 @@ $sb = New-Object System.Text.StringBuilder
 function Add-Line([string]$line = "") { [void]$sb.AppendLine($line) }
 
 Add-Line "======================================================================"
-Add-Line "COOL_FOX DIAGNOSTIC REPORT"
+Add-Line "COOL_FOX INTEGRATION DIAGNOSTIC REPORT"
 Add-Line "======================================================================"
 Add-Line "Start:       $($runStart.ToString('yyyy-MM-dd HH:mm:ss'))"
 Add-Line "End:         $($runEnd.ToString('yyyy-MM-dd HH:mm:ss')) (${duration}s)"
