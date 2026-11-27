@@ -45,6 +45,7 @@
   [switch]$NanGuard,
   [switch]$TargetVariants,
   [ValidateRange(-1,2500)][int]$StagingRestMs = -1,
+  [ValidateRange(-1,10000)][int]$BakeTexturesMs = -1,
   [switch]$PrepareOnly,
   [switch]$WarmShadersOnly
 )
@@ -130,6 +131,7 @@ if ($ProbeRays) { $env:VICTORY_PROBE_RAYS = '1' }
 if ($NanGuard) { $env:VICTORY_NAN_GUARD = '1' }
 if ($TargetVariants) { $env:VICTORY_TARGET_VARIANTS = '1' }
 if ($StagingRestMs -ge 0) { $env:VICTORY_STAGING_REST_MS = "$StagingRestMs" }
+if ($BakeTexturesMs -ge 0) { $env:VICTORY_BAKE_TEXTURES_MS = "$BakeTexturesMs" }
 
 if ($Preset -eq 'safe') {
   $env:VICTORY_UNDER_WIDE = "0"
@@ -259,6 +261,7 @@ if ($PrepareOnly) {
   Write-Host "LevelsOnDemand=$env:VICTORY_LEVELS_ON_DEMAND | CardAwake=$env:VICTORY_CARD_AWAKE"
   Write-Host "TableMemo=$env:VICTORY_TABLE_MEMO | PartialDelta=$env:VICTORY_PARTIAL_DELTA | ExactTextureAlias=$env:VICTORY_LIST_ALIAS_EXACT"
   if ($env:VICTORY_STAGING_REST_MS) { Write-Host "StagingRestMs=$env:VICTORY_STAGING_REST_MS" }
+  if ($env:VICTORY_BAKE_TEXTURES_MS) { Write-Host "BakeTexturesMs=$env:VICTORY_BAKE_TEXTURES_MS" }
   & $exe --version
   exit $LASTEXITCODE
 }
