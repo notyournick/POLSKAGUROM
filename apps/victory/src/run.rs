@@ -182,7 +182,7 @@ pub fn run(
         if patched == SITES.len() {
             victory_hle::port_descriptors::hooked(image.base(), size, patched);
         } else {
-            tracing::warn!(patched, expected = SITES.len(), "descriptor hook coverage is incomplete; using the descriptor scan");
+            eprintln!("VIctory: {patched}/{} descriptor hooks installed; using the descriptor scan", SITES.len());
         }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
