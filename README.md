@@ -28,10 +28,11 @@ $env:VICTORY_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'POLSKAGUROM\cache'
 $env:VICTORY_DATA_DIR = Join-Path $env:LOCALAPPDATA 'POLSKAGUROM\data'
 $env:VICTORY_PORT_GUARD = '1'
 $env:VICTORY_PORT_JOURNAL = '1'
+$env:VICTORY_LIMIT_IDLE_LIST_TRIM = '1'
 .\Play-VIctory.cmd pareto-residency
 ```
 
-The launcher selects the Series S profile. Guard and Journal are opt-in and the example enables both. For a per-present CSV, set `VICTORY_PRESENT_TIMES` to the full path of a new `.csv` file in an existing writable folder before launching.
+The launcher selects the Series S profile. The example enables Guard, Journal and the experimental four-list idle trim limit. In one short driving comparison, the limit reduced steady p99 from 212.28 ms to 144.68 ms and hitches of at least 200 ms from 13.5 per minute to zero. The measured gameplay windows were 31.20 and 25.84 seconds, and longer runs remain to be tested. For a per-present CSV, set `VICTORY_PRESENT_TIMES` to the full path of a new `.csv` file in an existing writable folder before launching.
 
 Commands, debugging switches, and upstream's own description live in [docs/README-fxceless.md](docs/README-fxceless.md) and [docs/findings.md](docs/findings.md). Every `VICTORY_*` environment variable is documented in a comment where it is read.
 

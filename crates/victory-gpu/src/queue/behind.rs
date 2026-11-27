@@ -624,6 +624,13 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
+        let (scope, lists, parts) = match &self {
+            Job::Run(_, lists, _) => ("queue_run", lists.len(), 1),
+            Job::Joined(_, lists, _, parts, _) => ("queue_joined", lists.len(), parts.len() + 1),
+            Job::Present(..) => ("queue_present", 0, 0),
+            _ => ("queue_other", 0, 0),
+        };
+        let _slow = crate::slow_submit::Trace::new(scope, lists, parts, "queue_job");
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",

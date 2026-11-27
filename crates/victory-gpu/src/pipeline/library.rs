@@ -572,6 +572,12 @@ pub(crate) fn pipeline(
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
+    // The lifecycle shutdown calls save(true). Leave both dirty indicators
+    // intact until then when testing the cost of in-game checkpoints.
+    static EXIT_ONLY: OnceLock<bool> = OnceLock::new();
+    if !now && *EXIT_ONLY.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_SAVE_ON_EXIT_ONLY").is_some_and(|v| v == "1")) {
+        return;
+    }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
@@ -602,6 +608,7 @@ pub(crate) fn save(now: bool) {
         if added == 0 {
             0
         } else {
+            let _serialize = crate::slow_submit::Trace::new("pipeline_cache_save", 0, 0, "serialize_library");
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");

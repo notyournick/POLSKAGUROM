@@ -48,6 +48,8 @@ mod book;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod slow_submit;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
@@ -143,3 +145,7 @@ pub use watch::{
     writing as kernel_will_write,
 };
 
+#[cfg(test)]
+mod faza1_tests;
+#[cfg(test)]
+mod faza2_tests;
