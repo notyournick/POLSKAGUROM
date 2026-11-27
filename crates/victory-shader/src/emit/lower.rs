@@ -4653,6 +4653,17 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        // A single straight-line primitive export already writes every slot.
+        // Emitting a degenerate triangle first can hide that export on WARP.
+        if threads == mesh.max_primitives && self.x.p.blocks.len() == 1 {
+            let mut exports = self.x.io.exports.iter().filter(|export| export.target == Target::Primitive);
+            if let Some(export) = exports.next()
+                && exports.next().is_none()
+                && self.x.st.guards[export.site.0][export.site.1].is_none()
+            {
+                return Ok(());
+            }
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those

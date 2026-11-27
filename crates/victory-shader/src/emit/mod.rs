@@ -887,21 +887,8 @@ fn emit_program(
     for e in &mut prims {
         e.interp = 1;
     }
-    // A mesh group's id arrives multiplied by max(threads, vertices,
-    // primitives) (the code divides by that); the thread count is in PSV0
-    // from runtime info version 2 on.
-    // shortcut: older containers fall back to the group's lane count, right
-    // when the HLSL group fills its waves (the title's do).
     let mesh_stride = match &native.io {
-        crate::native::StageIo::Ms(ms) => {
-            let psv = c.part(FourCC::PSV0).map(|p| p.data);
-            let threads = psv
-                .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
-                .and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
-            threads.map_or(ms.threads, |t| {
-                t.max(ms.max_vertices).max(ms.max_primitives)
-            })
-        }
+        crate::native::StageIo::Ms(ms) => mesh_stride(c.part(FourCC::PSV0).map(|p| p.data), ms),
         _ => 0,
     };
     let l = lower::lower(&lower::Parts {
@@ -1000,6 +987,23 @@ fn vertex_output_interpolation(
         }
     }
     Ok(())
+}
+
+/// The guest mesh group ID is multiplied by the greatest of the thread
+/// count and the vertex and primitive limits. PSV0 v2 stores X, Y and Z.
+fn mesh_stride(psv: Option<&[u8]>, ms: &crate::native::MeshIo) -> u32 {
+    use crate::dxbc::u32_at;
+
+    let threads = psv
+        .filter(|data| u32_at(data, 0).is_ok_and(|size| size >= 48))
+        .and_then(|data| {
+            let x = u32_at(data, 4 + 36).ok()?;
+            let y = u32_at(data, 4 + 40).ok()?;
+            let z = u32_at(data, 4 + 44).ok()?;
+            x.checked_mul(y)?.checked_mul(z).filter(|&count| count != 0)
+        })
+        .unwrap_or(ms.threads);
+    threads.max(ms.max_vertices).max(ms.max_primitives)
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -1128,6 +1132,33 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn mesh_stride_uses_full_thread_count_and_output_limits() {
+        let mut mesh = crate::native::MeshIo {
+            outputs: Vec::new(),
+            clip_cntl: 0,
+            threads: 32,
+            max_vertices: 48,
+            max_primitives: 24,
+            topology: 2,
+            lds_bytes: 0,
+        };
+        let mut psv = [0u8; 52];
+        psv[..4].copy_from_slice(&48u32.to_le_bytes());
+        for (word, dim) in psv[40..].chunks_exact_mut(4).zip([8u32, 4, 2]) {
+            word.copy_from_slice(&dim.to_le_bytes());
+        }
+        assert_eq!(super::mesh_stride(Some(&psv), &mesh), 64);
+        assert_eq!(super::mesh_stride(Some(&psv[..48]), &mesh), 48);
+        assert_eq!(super::mesh_stride(None, &mesh), 48);
+        mesh.max_primitives = 96;
+        assert_eq!(super::mesh_stride(Some(&psv), &mesh), 96);
+        assert_eq!(super::mesh_stride(None, &mesh), 96);
+        mesh.max_primitives = 24;
+        psv[48..].fill(0);
+        assert_eq!(super::mesh_stride(Some(&psv), &mesh), 48);
+    }
+
     #[test]
     fn interpolated_f16_writes_the_op_sel_half_with_modifiers() {
         // p1_f32 v2, v0, attr0.x; then a p2_f16 completing it into v3, which holds a value
