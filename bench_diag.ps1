@@ -35,6 +35,7 @@
   [string]$AsyncResident = "",
   [int]$RipeBlocks = -1,
   [switch]$Integrated,
+  [switch]$IntegratedV2,
   [ValidateSet('0','1')][string]$LevelsOnDemand,
   [ValidateSet('0','1','turns')][string]$CardAwake,
   [ValidateSet('off','verify','on')][string]$TableMemo,
@@ -51,6 +52,17 @@
 $ErrorActionPreference = 'Continue'
 $root = $PSScriptRoot
 $testData = "$root-data"
+if ($IntegratedV2) {
+  $Integrated = $true
+  if (!$CacheDir) { $CacheDir = Join-Path $testData 'cache-v2' }
+  if (!$TableMemo) { $TableMemo = 'on' }
+  if ($StagingRestMs -lt 0) { $StagingRestMs = 1000 }
+  if ($LandThreads -eq 0) { $LandThreads = 6 }
+  $DropDxil = $true
+  $ProbeRays = $true
+  $NanGuard = $true
+  $TargetVariants = $true
+}
 $game = Join-Path $GameDir "game_scarlett_master.exe"
 $exe  = if ($DiagBuild) {
   "$root\target\diag\victory.exe"
@@ -246,6 +258,7 @@ if ($PrepareOnly) {
   Write-Host "Data: $env:VICTORY_DATA_DIR"
   Write-Host "LevelsOnDemand=$env:VICTORY_LEVELS_ON_DEMAND | CardAwake=$env:VICTORY_CARD_AWAKE"
   Write-Host "TableMemo=$env:VICTORY_TABLE_MEMO | PartialDelta=$env:VICTORY_PARTIAL_DELTA | ExactTextureAlias=$env:VICTORY_LIST_ALIAS_EXACT"
+  if ($env:VICTORY_STAGING_REST_MS) { Write-Host "StagingRestMs=$env:VICTORY_STAGING_REST_MS" }
   & $exe --version
   exit $LASTEXITCODE
 }
