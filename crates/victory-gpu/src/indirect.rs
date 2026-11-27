@@ -2696,7 +2696,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             sig.unwrap()
         };
-        // Three records of 65,535 x 16 groups: about half the budget each.
+        // Three records of 32,768 x 32 groups: exactly half the budget each.
+        // Two fill it even when a record that does not fit takes nothing.
         let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE)) else {
             return;
         };
@@ -2709,7 +2710,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: mapped buffers of these sizes; nothing runs yet.
         unsafe {
             for i in 0..3 {
-                let words = [65535u32, 16, 1];
+                let words = [32768u32, 32, 1];
                 std::ptr::copy_nonoverlapping(
                     words.as_ptr().cast::<u8>(),
                     big_ptr.add(i * STRIDE as usize),
@@ -3146,13 +3147,15 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     }
 
     /// Records past the list's budget come out empty, and one read by many
-    /// executions is charged for each.
+    /// executions is charged for each. With REST=0 a rejected record costs
+    /// nothing, so a later small record can still fit.
     #[test]
     fn warp_batch_charges_every_execution() {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let source = batch::SOURCE.replace("REST ?", "false ?");
+        let pass = make_from(&warp.device, &source).expect("the batched clamp must compile on WARP");
         const BUDGET: u32 = 1 << 27;
         // 2^26 vertices each, as much as a draw is let run: two fill it.
         for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
@@ -3170,6 +3173,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(r as usize * 4 + w).write_volatile(word);
                     }
                 }
+                for (w, word) in [1u32, 1, 7, 9].into_iter().enumerate() {
+                    src_ptr.cast::<u32>().add(records as usize * 4 + w).write_volatile(word);
+                }
                 batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
             };
             for _ in 0..times {
@@ -3177,6 +3183,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     assert_eq!(table.place(1, r * 16, 0), Some(r * u64::from(batch::SLOT)));
                 }
             }
+            assert_eq!(table.place(1, records * 16, 0), Some(records * u64::from(batch::SLOT)));
             // SAFETY: an open list; the records are readable as arguments.
             unsafe {
                 warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -3192,7 +3199,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            let charged = (1 << 26) * times * filled as u32;
+            let small_fits = u32::from(charged < BUDGET);
+            // SAFETY: the list has run; the extra record is inside the mapping.
+            let small = unsafe {
+                std::slice::from_raw_parts(back_ptr.cast::<u32>().add(records as usize * batch::SLOT as usize / 4), 4)
+            };
+            assert_eq!(small, [small_fits, small_fits, 7, 9], "{times} times {records}: later small draw");
+            assert_eq!(spent, charged + small_fits, "only accepted executions spend budget");
         }
     }
 

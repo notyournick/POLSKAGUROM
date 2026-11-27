@@ -725,6 +725,11 @@ impl Module {
 
     fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
+        // Keep precise operations distinct. The flag stays on the instruction
+        // through operand remapping and dead-code elimination.
+        if inst.precise {
+            return None;
+        }
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way

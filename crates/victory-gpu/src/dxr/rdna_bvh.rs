@@ -169,6 +169,55 @@ pub struct ExtractedBlas {
     pub triangles: Vec<RdnaTriangle>,
 }
 
+pub const RDNA_GEOM_FLAG_NON_OPAQUE: u8 = 0x1;
+pub const RDNA_GEOM_FLAG_NO_DUPLICATE_ANYHIT: u8 = 0x2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RdnaTriangleMetadata {
+    pub geometry_index: u32,
+    pub geometry_flags: u8,
+    pub is_opaque: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RdnaTriangleWithMeta {
+    pub triangle: RdnaTriangle,
+    pub meta: RdnaTriangleMetadata,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtractedBlasWithMeta {
+    pub header: RdnaBvhHeader,
+    pub triangles: Vec<RdnaTriangleWithMeta>,
+}
+
+pub fn decode_triangle_sideband(words: &[u32; 16], tri_index: u8) -> RdnaTriangleMetadata {
+    let id_byte = ((words[15] >> (8 * (tri_index & 3))) & 0xFF) as u8;
+    let geometry_flags = (id_byte >> 4) & 0x03;
+    RdnaTriangleMetadata {
+        geometry_index: u32::from((id_byte >> 6) & 0x03),
+        geometry_flags,
+        is_opaque: (geometry_flags & RDNA_GEOM_FLAG_NON_OPAQUE) == 0,
+    }
+}
+
+pub fn decode_sideband_entry(sideband_dword: u32) -> RdnaTriangleMetadata {
+    let geometry_flags = ((sideband_dword >> 24) & 0x03) as u8;
+    RdnaTriangleMetadata {
+        geometry_index: sideband_dword & 0x00FF_FFFF,
+        geometry_flags,
+        is_opaque: (geometry_flags & RDNA_GEOM_FLAG_NON_OPAQUE) == 0,
+    }
+}
+
+pub const fn is_dynamic_bvh(header: &RdnaBvhHeader) -> bool {
+    header.is_bottom_level() && !header.is_compacted() && !header.is_rehydrated()
+}
+
+pub fn extract_blas_triangles_with_metadata(bytes: &[u8]) -> Result<ExtractedBlasWithMeta, DxrDecodeError> {
+    extract_blas_metadata(bytes)
+}
+
 /// Decodes the 3 vertices of triangle `tri_index` (0..4) from a 64-byte RDNA2 triangle node.
 pub fn decode_triangle_vertex_order(words: &[u32; 16], tri_index: u32) -> [[f32; 3]; 3] {
     let k = tri_index & 3;
@@ -212,9 +261,17 @@ pub fn decode_triangle_node(
 
 /// Extracts all BLAS triangles from an RDNA2 BVH buffer.
 pub fn extract_blas_triangles(bytes: &[u8]) -> Result<ExtractedBlas, DxrDecodeError> {
+    let extracted = extract_blas_metadata(bytes)?;
+    Ok(ExtractedBlas {
+        header: extracted.header,
+        triangles: extracted.triangles.into_iter().map(|tri| tri.triangle).collect(),
+    })
+}
+
+fn extract_blas_metadata(bytes: &[u8]) -> Result<ExtractedBlasWithMeta, DxrDecodeError> {
     let header = RdnaBvhHeader::parse(bytes)?;
     if header.leaf_offset == 0 || header.element_count == 0 {
-        return Ok(ExtractedBlas {
+        return Ok(ExtractedBlasWithMeta {
             header,
             triangles: Vec::new(),
         });
@@ -255,10 +312,21 @@ pub fn extract_blas_triangles(bytes: &[u8]) -> Result<ExtractedBlas, DxrDecodeEr
             }
         });
 
-        triangles.extend(decode_triangle_node(&words, mask, node_off as u32));
+        for k in 0..4u8 {
+            if mask & (1 << k) != 0 {
+                triangles.push(RdnaTriangleWithMeta {
+                    triangle: RdnaTriangle {
+                        vertices: decode_triangle_vertex_order(&words, u32::from(k)),
+                        node_offset: node_off as u32,
+                        tri_index: k,
+                    },
+                    meta: decode_triangle_sideband(&words, k),
+                });
+            }
+        }
     }
 
-    Ok(ExtractedBlas { header, triangles })
+    Ok(ExtractedBlasWithMeta { header, triangles })
 }
 
 /// Parsed 128-byte RDNA2 TLAS instance node.

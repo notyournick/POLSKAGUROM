@@ -104,6 +104,10 @@ if ($FsrDll -and (Test-Path $FsrDll)) {
     $console = @('--console', 'series-s')
 }
 
+$testData = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\cool_fox-integration-data'))
+if (!$env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR = Join-Path $testData 'cache-pareto' }
+if (!$env:VICTORY_DATA_DIR) { $env:VICTORY_DATA_DIR = Join-Path $testData 'saves' }
+
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'
 Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }

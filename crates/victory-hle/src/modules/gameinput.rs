@@ -80,6 +80,112 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
+/// (`VICTORY_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
+/// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
+/// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
+/// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
+const GTA_BUTTONS: [(u8, u32); 26] = [
+    (0x1B, MENU),           // Esc (also unlocks mouse look)
+    (b'P', MENU),           // Pause / Map
+    (b'V', VIEW),           // Change camera perspective
+    (0xA0, A),              // Left Shift: Sprint
+    (0xA1, A),              // Right Shift: Sprint
+    (0x0D, A),              // Enter: Confirm (menus)
+    (0x20, X),              // Space: Jump / Climb / Vault
+    (b'X', X),              // X fallback
+    (b'R', B),              // Reload / Melee
+    (0x08, B),              // Backspace: Back / Cancel (menus)
+    (b'F', Y),              // Enter / Exit vehicle
+    (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
+    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
+    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
+    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
+    (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
+    (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
+    (b'H', RIGHT_STICK),    // H fallback (R3)
+    (b'E', RIGHT),          // E: Interact / Talk (D-pad Right)
+    (0x27, RIGHT),          // Right arrow (D-pad Right)
+    (0x26, UP),             // Up arrow: Phone (D-pad Up)
+    (b'M', UP),             // M: Phone / Menu (D-pad Up)
+    (0x28, DOWN),           // Down arrow: Character wheel / Minimap (D-pad Down)
+    (b'Z', DOWN),           // Z: Expand minimap / Character wheel (D-pad Down)
+    (0x25, LEFT),           // Left arrow (D-pad Left)
+    (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
+];
+
+/// GTA V PC-style keyboard + mouse stand-in pad (`VICTORY_KBM_GTA=1`).
+/// Off by default so the existing keyboard table and tests stay unchanged.
+fn gta_kbm() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_KBM_GTA").is_some_and(|v| v != "0" && !v.is_empty())
+    });
+    *ENABLED
+}
+
+/// Mouse-look sensitivity multiplier for `VICTORY_KBM_GTA=1`
+/// (`VICTORY_MOUSE_SENS`, default `1.0`).
+#[cfg(windows)]
+fn mouse_sens() -> f32 {
+    static SENS: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("VICTORY_MOUSE_SENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0)
+    });
+    *SENS
+}
+
+/// Invert mouse Y axis for `VICTORY_KBM_GTA=1` (`VICTORY_MOUSE_INVERT_Y=1`).
+#[cfg(windows)]
+fn mouse_invert_y() -> bool {
+    static INVERT: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v != "0" && !v.is_empty())
+    });
+    *INVERT
+}
+
+/// Exponentially smoothed mouse-delta to right-stick velocity converter.
+///
+/// The poll loop runs at 125 Hz (8 ms) while 3D gameplay may render at low
+/// framerates (~5 FPS). A 45 ms half-life keeps flicks alive long enough for
+/// the next rendered frame to sample them while settling cleanly to zero.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MouseLook {
+    vx: f32,
+    vy: f32,
+}
+
+#[cfg(any(windows, test))]
+impl MouseLook {
+    const BASE_SENS: f32 = 0.022;
+    const HALF_LIFE_SECS: f32 = 0.045;
+    const DEADZONE: f32 = 0.015;
+
+    fn reset(&mut self) {
+        self.vx = 0.0;
+        self.vy = 0.0;
+    }
+
+    fn step(&mut self, dx: i32, dy: i32, dt: Duration, sens: f32, invert_y: bool) -> (f32, f32) {
+        let dt_secs = dt.as_secs_f32().clamp(0.001, 0.25);
+        let decay = 0.5_f32.powf(dt_secs / Self::HALF_LIFE_SECS);
+        let scale = Self::BASE_SENS * sens;
+        let y_sign = if invert_y { 1.0 } else { -1.0 };
+        self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
+        self.vy = (self.vy * decay + dy as f32 * scale * y_sign).clamp(-1.0, 1.0);
+        if self.vx.abs() < Self::DEADZONE {
+            self.vx = 0.0;
+        }
+        if self.vy.abs() < Self::DEADZONE {
+            self.vy = 0.0;
+        }
+        (self.vx, self.vy)
+    }
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -113,9 +219,17 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Extra stand-in pad input from the mouse when `VICTORY_KBM_GTA=1`.
+    fn mouse_pad(&mut self) -> PadState {
+        PadState::default()
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    fallback_for(keys, gta_kbm())
+}
+
+fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -123,13 +237,14 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let table: &[(u8, u32)] = if gta { &GTA_BUTTONS } else { &FALLBACK_BUTTONS };
     PadState {
-        buttons: FALLBACK_BUTTONS
+        buttons: table
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        left_trigger: if gta { 0.0 } else { on(b'Z') },
+        right_trigger: if gta { 0.0 } else { on(b'C') },
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
@@ -310,6 +425,7 @@ struct Registration {
     status: u32,
     context: usize,
     callback: DeviceCallback,
+    enumerating: bool,
 }
 
 impl Registration {
@@ -430,12 +546,16 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let keys = source.keys();
+            let mouse = source.mouse_pad();
+            (pads, keys, mouse)
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self
+            .state()
+            .poll(&self.devices, self.one_pad, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -481,11 +601,20 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: PadState,
     ) -> Vec<Event> {
         let now = now();
-        let mut events = std::mem::take(&mut self.pending);
+        let mut events = Vec::new();
+        for event in std::mem::take(&mut self.pending) {
+            if self.callbacks.iter().any(|r| r.token == event.registration.token && r.enumerating) {
+                self.pending.push(event);
+            } else {
+                events.push(event);
+            }
+        }
+        let stand_in = merged(fallback(&keys), mouse);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +623,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -536,12 +665,16 @@ impl State {
             } else {
                 (STATUS_CONNECTED, 0)
             };
-            events.extend(
-                self.callbacks
-                    .iter()
-                    .filter(|r| r.matches(devices, index) && r.status & STATUS_CONNECTED != 0)
-                    .map(|r| r.event(index, now, current, previous)),
-            );
+            for registration in self.callbacks.iter()
+                .filter(|r| r.matches(devices, index) && r.status & STATUS_CONNECTED != 0)
+            {
+                let event = registration.event(index, now, current, previous);
+                if registration.enumerating {
+                    self.pending.push(event);
+                } else {
+                    events.push(event);
+                }
+            }
         }
     }
 }
@@ -788,6 +921,7 @@ extern "system" fn register_device(
         status,
         context: context as usize,
         callback,
+        enumerating: enumeration != 0 && enumeration != ASYNC_ENUMERATION,
     };
     let mut found = Vec::new();
     {
@@ -805,16 +939,23 @@ extern "system" fn register_device(
             devices = found.len(),
             "input device callback"
         );
+        // Publish the token before the callback becomes visible to polling.
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(registration.token) };
+        }
         state.callbacks.push(registration);
         if enumeration == ASYNC_ENUMERATION {
             state.pending.append(&mut found);
         }
     }
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(registration.token) };
-    }
     hub.deliver(found);
+    if registration.enumerating
+        && let Some(active) = hub.state().callbacks.iter_mut()
+            .find(|r| r.token == registration.token)
+    {
+        active.enumerating = false;
+    }
     S_OK
 }
 /// Guide button and keyboard layout callbacks: neither ever changes here.
@@ -1119,6 +1260,7 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1132,7 +1274,8 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+        SetCursorPos,
     };
 
     use super::*;
@@ -1177,6 +1320,12 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        mouse_locked: bool,
+        just_locked: bool,
+        toggle_was_down: bool,
+        anchor: (i32, i32),
+        mouse_last_poll: Option<Instant>,
+        mouse_look: MouseLook,
     }
 
     impl Source for Host {
@@ -1239,6 +1388,116 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+
+        fn mouse_pad(&mut self) -> PadState {
+            if !gta_kbm() {
+                return PadState::default();
+            }
+            let Some(hwnd) = foreground_window() else {
+                if self.mouse_locked {
+                    self.mouse_locked = false;
+                    tracing::info!("mouse look unlocked (focus lost)");
+                }
+                self.mouse_look.reset();
+                self.mouse_last_poll = None;
+                self.toggle_was_down = false;
+                return PadState::default();
+            };
+
+            let key_down = |vk: i32| {
+                // SAFETY: plain async key state query.
+                unsafe { GetAsyncKeyState(vk) < 0 }
+            };
+
+            // Toggle mouse-look lock with F2 (0x71) or ` / ~ (0xC0).
+            let toggle_down = key_down(0x71) || key_down(0xC0);
+            if toggle_down && !self.toggle_was_down {
+                self.mouse_locked = !self.mouse_locked;
+                self.just_locked = self.mouse_locked;
+                self.mouse_look.reset();
+                tracing::info!(locked = self.mouse_locked, "mouse look toggled");
+            }
+            self.toggle_was_down = toggle_down;
+
+            // Esc (0x1B) or P opens the pause menu and frees the mouse so the
+            // user is never trapped in mouse-look mode.
+            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
+                self.mouse_locked = false;
+                self.mouse_look.reset();
+                tracing::info!("mouse look unlocked (menu key)");
+            }
+
+            let Some((c_left, c_top, c_right, c_bottom)) = client_rect_screen(hwnd) else {
+                self.mouse_look.reset();
+                self.mouse_last_poll = None;
+                return PadState::default();
+            };
+            let mut pos = POINT::default();
+            // SAFETY: valid pointer to our initialized POINT.
+            if unsafe { GetCursorPos(&mut pos) } == 0 {
+                return PadState::default();
+            }
+
+            let now = Instant::now();
+            let dt = self
+                .mouse_last_poll
+                .replace(now)
+                .map_or(POLL, |prev| now.saturating_duration_since(prev));
+
+            let (right_x, right_y) = if self.mouse_locked {
+                let cx = c_left + (c_right - c_left) / 2;
+                let cy = c_top + (c_bottom - c_top) / 2;
+                let (dx, dy) = if self.just_locked {
+                    self.just_locked = false;
+                    // SAFETY: recenters the cursor inside our own foreground window.
+                    unsafe { SetCursorPos(cx, cy) };
+                    let mut settled = POINT { x: cx, y: cy };
+                    // SAFETY: valid pointer to our initialized POINT; read back the
+                    // actual cursor position so fractional DPI scaling never drifts.
+                    unsafe { GetCursorPos(&mut settled) };
+                    self.anchor = (settled.x, settled.y);
+                    (0, 0)
+                } else {
+                    let dx = pos.x - self.anchor.0;
+                    let dy = pos.y - self.anchor.1;
+                    if dx != 0 || dy != 0 {
+                        // SAFETY: recenters the cursor inside our own foreground window.
+                        unsafe { SetCursorPos(cx, cy) };
+                        let mut settled = POINT { x: cx, y: cy };
+                        // SAFETY: valid pointer to our initialized POINT; read back the
+                        // actual cursor position so fractional DPI scaling never drifts.
+                        unsafe { GetCursorPos(&mut settled) };
+                        self.anchor = (settled.x, settled.y);
+                    }
+                    (dx, dy)
+                };
+                self.mouse_look
+                    .step(dx, dy, dt, mouse_sens(), mouse_invert_y())
+            } else {
+                self.mouse_look.reset();
+                (0.0, 0.0)
+            };
+
+            let in_client =
+                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+            let mut pad = PadState {
+                right_x,
+                right_y,
+                ..Default::default()
+            };
+            if self.mouse_locked || in_client {
+                if key_down(0x01) {
+                    pad.right_trigger = 1.0; // LMB: Shoot / Attack / Gas (RT)
+                }
+                if key_down(0x02) {
+                    pad.left_trigger = 1.0; // RMB: Aim / Brake-Reverse (LT)
+                }
+                if key_down(0x04) {
+                    pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
+                }
+            }
+            pad
+        }
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
@@ -1282,14 +1541,47 @@ mod host {
             .collect()
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    /// The foreground window if it belongs to our process.
+    fn foreground_window() -> Option<HWND> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            GetWindowThreadProcessId(hwnd, &mut process);
+            (process == GetCurrentProcessId()).then_some(hwnd)
         }
+    }
+
+    /// The foreground window is one of ours (the title's or our fallback).
+    fn focused() -> bool {
+        foreground_window().is_some()
+    }
+
+    /// Client area in screen coordinates using only `Win32_UI_WindowsAndMessaging`.
+    fn client_rect_screen(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+        let mut win = RECT::default();
+        let mut cli = RECT::default();
+        // SAFETY: valid pointers to our stack RECTs.
+        unsafe {
+            if GetWindowRect(hwnd, &mut win) == 0 || GetClientRect(hwnd, &mut cli) == 0 {
+                return None;
+            }
+        }
+        let cw = cli.right - cli.left;
+        let ch = cli.bottom - cli.top;
+        if cw < 64 || ch < 64 {
+            return None;
+        }
+        let ww = win.right - win.left;
+        let border = ((ww - cw) / 2).max(0);
+        let left = win.left + border;
+        let right = left + cw;
+        let bottom = win.bottom - border;
+        let top = (bottom - ch).max(win.top);
+        Some((left, top, right, bottom))
     }
 
     #[test]
@@ -1329,6 +1621,7 @@ mod tests {
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: PadState,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1343,6 +1636,9 @@ mod tests {
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
+        }
+        fn mouse_pad(&mut self) -> PadState {
+            self.0.lock().unwrap().mouse
         }
     }
 
@@ -1705,5 +2001,92 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn gta_kbm_maps_pc_style_keys_and_smooths_mouse_look() {
+        let keys = vec![
+            key(b'W'),
+            key(0xA0), // Left Shift -> A (Sprint)
+            key(0x20), // Space -> X (Jump)
+            key(b'R'), // R -> B (Reload)
+            key(b'F'), // F -> Y (Enter/Exit vehicle)
+            key(0x09), // Tab -> LB (Weapon wheel)
+            key(b'Q'), // Q -> RB (Cover)
+            key(0xA2), // Left Ctrl -> L3 (Crouch)
+            key(b'C'), // C -> R3 (Look behind), not RT
+            key(b'E'), // E -> D-pad Right (Interact)
+            key(b'Z'), // Z -> D-pad Down (Minimap), not LT
+            key(b'V'), // V -> View (Camera)
+            key(0x1B), // Esc -> Menu
+        ];
+        let mapped = fallback_for(&keys, true);
+        assert_eq!(
+            mapped.buttons,
+            A | X
+                | B
+                | Y
+                | LEFT_SHOULDER
+                | RIGHT_SHOULDER
+                | LEFT_STICK
+                | RIGHT_STICK
+                | RIGHT
+                | DOWN
+                | VIEW
+                | MENU
+        );
+        assert_eq!(mapped.left_y, 1.0);
+        assert_eq!(mapped.left_trigger, 0.0);
+        assert_eq!(mapped.right_trigger, 0.0);
+
+        // Mouse pad merges cleanly into the stand-in pad.
+        let (hub, host) = fake_with(true);
+        {
+            let mut h = host.lock().unwrap();
+            h.keys = vec![key(b'W')];
+            h.mouse = PadState {
+                buttons: RIGHT_STICK,
+                left_trigger: 1.0,
+                right_trigger: 1.0,
+                right_x: 0.75,
+                right_y: -0.25,
+                ..Default::default()
+            };
+        }
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let got = pad(r);
+        assert_eq!(got.buttons, RIGHT_STICK);
+        assert_eq!(
+            (
+                got.left_y,
+                got.left_trigger,
+                got.right_trigger,
+                got.right_x,
+                got.right_y
+            ),
+            (1.0, 1.0, 1.0, 0.75, -0.25)
+        );
+        release(r);
+
+        let mut look = MouseLook::default();
+        let (rx, ry) = look.step(20, -10, POLL, 1.0, false);
+        assert!(
+            (0.3..=1.0).contains(&rx),
+            "mouse right should push +right_x, got {rx}"
+        );
+        assert!(
+            (0.15..=1.0).contains(&ry),
+            "mouse up (-dy) should push +right_y, got {ry}"
+        );
+        // Inverted Y flips the vertical axis.
+        look.reset();
+        let (_, ry_inv) = look.step(0, -10, POLL, 1.0, true);
+        assert!(ry_inv < -0.15, "invert_y should flip right_y, got {ry_inv}");
+        // Decays back to zero when the mouse stops moving.
+        for _ in 0..40 {
+            look.step(0, 0, POLL, 1.0, false);
+        }
+        assert_eq!(look.step(0, 0, POLL, 1.0, false), (0.0, 0.0));
     }
 }

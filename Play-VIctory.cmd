@@ -1,10 +1,15 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
-  echo Usage: Play-VIctory.cmd pareto-residency 1>&2
+if not "%~1"=="" if /i not "%~1"=="pareto-residency" if /i not "%~1"=="raytracing" (
+  echo Usage: Play-VIctory.cmd [pareto-residency^|raytracing] 1>&2
   exit /b 2
 )
-if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
+if /i "%~1"=="raytracing" (
+  if not defined VICTORY_BVH_BUILDER set "VICTORY_BVH_BUILDER=1"
+  if not defined VICTORY_DXR_HW set "VICTORY_DXR_HW=1"
+  if not defined VICTORY_DXR_VRAM_MB set "VICTORY_DXR_VRAM_MB=512"
+)
+if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo Set VICTORY_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
   exit /b 2
@@ -16,7 +21,8 @@ if not exist "%runner%" (
   exit /b 2
 )
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
-if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%~dp0..\cool_fox-integration-data\cache-pareto"
+if not defined VICTORY_DATA_DIR set "VICTORY_DATA_DIR=%~dp0..\cool_fox-integration-data\saves"
 if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
 if not defined VICTORY_RELAY set "VICTORY_RELAY=2"
 if not defined VICTORY_WIDE_BACK set "VICTORY_WIDE_BACK=1"

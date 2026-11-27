@@ -270,6 +270,8 @@ impl Bools {
     /// would (nothing below such conditions ends it early, so it either
     /// makes all those splits or runs out among them), and gives the same
     /// answer.
+const MAX_STRUCTURE_DEPTH: usize = 512;
+
     fn meet_in(
         &self,
         at: usize,
@@ -277,6 +279,9 @@ impl Bools {
         budget: &mut usize,
         seen: &mut Meets,
     ) -> bool {
+        if work.len() > Self::MAX_STRUCTURE_DEPTH * 8 {
+            return true;
+        }
         // Constants either fail or say nothing.
         let mut kept = at;
         for i in at..work.len() {

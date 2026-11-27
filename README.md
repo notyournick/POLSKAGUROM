@@ -1,39 +1,46 @@
-# VIctory — NVIDIA RTX Fork (POLSKAGUROM)
+# POLSKAGUROM
 
-A fork of **[cool_fox](https://github.com/codec-d/cool_fox)** (and upstream [VIctory](https://github.com/Marvisak/VIctory)), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
+POLSKAGUROM is an NVIDIA RTX-focused fork of [cool_fox](https://github.com/codec-d/cool_fox) and [VIctory](https://github.com/Marvisak/VIctory). It runs an Xbox Series title on Windows using an Xbox dump you supply. The fork focuses on rendering correctness, frame pacing and memory pressure on discrete GPUs.
 
-This repository is specifically focused on **NVIDIA RTX GPUs** (Wave32 lowering, 16 GB VRAM / 32 GB System RAM residency budgets, Resizable BAR / `GPU_UPLOAD` topology detection, native DXR Tier 1.1 `RayQuery` / `TraceRayInline` infrastructure, and OptiScaler / DLSS hook support) — **not AMD RDNA**.
-
-**This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
+Bring your own complete dump. The project is independent of the game's developer and publisher.
 
 ## Requirements
 
 - Windows 10/11 x64
 - CPU with AVX2 (tuned for 8+ P-cores, e.g. `VICTORY_WIDE_THREADS=8`)
-- **NVIDIA RTX GPU** supporting Direct3D 12, Shader Model 6.6, Mesh Shaders, and DXR Tier 1.1 (tested on RTX 5060 Ti 16 GB + 32 GB System RAM)
+- Direct3D 12 GPU with Shader Model 6.6 and mesh shader support, plus DXR Tier 1.1 for hardware ray tracing
 - Pinned Rust toolchain and MSVC C++ build tools with Windows SDK
 - Your own complete Xbox dump of the title
 
 ## Build & Run
 
+Open PowerShell in the folder where you want the checkout. Replace the dump path with the folder containing `game_scarlett_master.exe`.
+
 ```powershell
-git clone https://github.com/polackangry/POLSKAGUROM
-cd POLSKAGUROM
+git clone https://github.com/polackangry/POLSKAGUROM.git
+if ($LASTEXITCODE -ne 0) { throw 'Clone failed.' }
+Set-Location -LiteralPath '.\POLSKAGUROM'
 cargo build --release --locked -p victory
-```
+if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
-Point the launcher at your own complete Xbox dump:
-
-```powershell
 $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
+$env:VICTORY_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'POLSKAGUROM\cache'
+$env:VICTORY_DATA_DIR = Join-Path $env:LOCALAPPDATA 'POLSKAGUROM\data'
+$env:VICTORY_PORT_GUARD = '1'
+$env:VICTORY_PORT_JOURNAL = '1'
 .\Play-VIctory.cmd pareto-residency
 ```
 
-The launcher selects the Series S profile and the RTX-tested residency settings, building its shader cache locally under `%LOCALAPPDATA%\VIctory\cache-pareto`. Set `VICTORY_CACHE_DIR` to reuse an existing cache outside the checkout.
+The launcher selects the Series S profile. Guard and Journal are opt-in and the example enables both. For a per-present CSV, set `VICTORY_PRESENT_TIMES` to the full path of a new `.csv` file in an existing writable folder before launching.
 
 Commands, debugging switches, and upstream's own description live in [docs/README-fxceless.md](docs/README-fxceless.md) and [docs/findings.md](docs/findings.md). Every `VICTORY_*` environment variable is documented in a comment where it is read.
 
-## What this NVIDIA fork adds on top of `cool_fox`
+## What's in this build
+
+- **Guard and Journal** reduce contention around write tracking and descriptor heap preparation. Guard coordinates faults and refreshes per memory block. Journal shards heap records and starts gathering them when the title submits work.
+- **Rendering integration** includes partial texture uploads, descriptor table memoization, render-target variants and support for DLSS via a separately supplied [OptiScaler](https://github.com/optiscaler/OptiScaler) package.
+- **Other opt-in ports** include descriptor write tracking (`VICTORY_PORT_DESCRIPTORS`), raw constant-buffer reads (`VICTORY_PORT_CBV`) and in-place constants (`VICTORY_PORT_CONSTANTS`). These were disabled in the benchmark below.
+- **Optional controls** include ambient settling (`VICTORY_AMBIENT_SETTLE=250,3`), a target frame interval (`VICTORY_FRAME_INTERVAL_MS=16.667`), and keyboard and mouse controls (`VICTORY_KBM_GTA=1`, F2 to toggle mouse look).
 
 - **16 GB VRAM & 32 GB RAM residency budgeting:** Active DXGI `QueryVideoMemoryInfo` VRAM pressure tracking, TDR-safe `Evict`/`MakeResident` residency management for empty texture pool heaps, tighter staging/snapshot retention, and optional DXIL bytecode release after PSO creation (`VICTORY_DROP_DXIL=1`).
 - **Non-UMA & CPU preparation optimizations:** Reduced redundant copyback/upload work, tuned worker thread scaling (`VICTORY_WIDE_THREADS`, `VICTORY_LAND_THREADS`), and upload pool reuse.
@@ -47,21 +54,43 @@ Commands, debugging switches, and upstream's own description live in [docs/READM
 - **Dedicated copy-queue texture uploads** (`VICTORY_SHOW_AFTER`) and **texture read-back** (boats float).
 - **Frame record and replay** ([docs/replay.md](docs/replay.md)).
 
+## RTX 5060 Ti benchmark
+
+One local run per configuration on a Core Ultra 7 270K Plus, RTX 5060 Ti 16 GB and 32 GB system RAM. Both used the Series S profile, DLSS through OptiScaler with frame generation off, eight wide workers, constant ambient `0.45` and a 10-second character texture bake budget. Frame metrics cover steady gameplay. Memory peaks cover the full session.
+
+| Metric | Previous DLSS run | DLSS with Guard + Journal |
+| --- | ---: | ---: |
+| Average FPS | 13.46 | **19.37** |
+| Median FPS | 13.35 | **18.80** |
+| Lowest sampled FPS | 9.9 | **15.9** |
+| CPU preparation per frame | 41.38 ms | **31.60 ms** |
+| Buffer copy time per frame | 20.71 ms | **13.06 ms** |
+| 99th-percentile present interval | 214.52 ms | **166.91 ms** |
+| Longest steady gameplay present interval | 565.61 ms | **316.96 ms** |
+| Steady intervals of 200 ms or longer per minute | 13.5 | **3.9** |
+| Peak dedicated VRAM | **4,574 MB** | 4,606 MB |
+| Peak private process RAM | 18,788 MB | **18,669 MB** |
+
+Draw counts differed between captures, so the table shows the observed run-to-run change. The Guard + Journal run still recorded a 3.24-second stall outside steady gameplay and a low of 199 MB of available system RAM. Metallic-looking character materials remain an open rendering issue.
+
 ## Credits
 
-This repository stands on the shoulders of a huge amount of upstream community work. Full git history is preserved, and commits taken from elsewhere retain their original authorship:
+Thanks to everyone who built, shared, reviewed or tested the work this fork builds on. The Git history records the source commits and their authorship.
 
 - **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** — the direct upstream fork this repository is built upon (NVIDIA Wave32 lowering, pareto-residency profile, portable launcher, and residency/stability improvements).
 - **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** — the major performance, relay, async-submit, copy-queue, and ray-tracing foundation underneath `cool_fox`.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors — the loader, runtime services, Direct3D 12 back end, and shader recompiler.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — the fork the downstream tree started from, and the contributors whose pull requests it carries.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)** — ray tracing fixes, cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)** — the ambient light idea, pipeline workers, and work by romainhedouin.
+- Belobug and contributors including romainhedouin shared the renderer ports, ambient work and pipeline improvements. [VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)
+- Op-lite and the Scarlett contributors shared the texture, descriptor and picture fixes that informed this integration. [victory-scarlett](https://github.com/Op-lite/victory-scarlett)
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
 - **[myokex/victory-amd](https://github.com/myokex/victory-amd)** — the guard over every view of a page (with Spexivus, joroyt, and tightfall), and Joshua Odom's reads into title memory.
 - **Geckomacabre** and **cxy0072019-sketch** — texture read-back.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title behaves under another layer; no code of it is here.
+- ivall's XCL served as an independent interoperability reference. [XCL](https://github.com/ivall/xcl)
+- The OptiScaler team made the upscaling integration possible. [OptiScaler](https://github.com/optiscaler/OptiScaler)
+- polackangry maintained the integration and ran the RTX 5060 Ti tests. [POLSKAGUROM](https://github.com/polackangry/POLSKAGUROM)
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later. See [LICENSE](LICENSE) and the [repository asset policy](docs/asset-policy.md) for the BCPack table exception.

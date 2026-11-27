@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
-use super::host::{GraphicsState, HostPipeline};
+use super::host::{GraphicsState, HostPipeline, TargetFormats};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -37,6 +37,8 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    formats: TargetFormats,
+    variant: OnceLock<Arc<Pending>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -67,6 +69,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         // clogging the cold compiler queue; skip unless VICTORY_RT_RESOLVE=1.
         std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
     });
+    if !skip_rt {
+        static LOGGED_RT: OnceLock<()> = OnceLock::new();
+        LOGGED_RT.get_or_init(|| {
+            tracing::info!("rtgi: CS_RaytracingResolve enabled (not left_out)");
+        });
+    }
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
     }
@@ -78,7 +86,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         }
         std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
     });
-    if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
+    if !skip_activate {
+        static LOGGED_ACTIVATE: OnceLock<()> = OnceLock::new();
+        LOGGED_ACTIVATE.get_or_init(|| {
+            tracing::info!("rtgi: CS_ScreenProbes_ActivateRays enabled (not left_out)");
+        });
+    }
+    if skip_activate && !victory_shader::emit::probe_rays() && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
     None
@@ -119,6 +133,7 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let formats = graphics.as_ref().map_or([0; 9], |state| state.formats());
         Pending {
             screen,
             scene_input,
@@ -128,6 +143,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            formats,
+            variant: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -216,6 +233,30 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+pub(crate) fn target_variants() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGET_VARIANTS").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn ready_for_targets<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    if p.formats == *bound || !super::host::formats_differ(&p.formats, bound) {
+        return ready(p);
+    }
+    let Some(graphics) = &p.graphics else { return ready(p) };
+    let formats = super::host::formats_for(&p.formats, bound);
+    let mut at = p;
+    for _ in 0..64 {
+        at = at.variant.get_or_init(|| {
+            tracing::info!(declared=?p.formats, bound=?formats, "creating host pipeline for bound render targets");
+            Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(graphics.with_formats(&formats)))))
+        });
+        if at.formats == formats {
+            return ready(at);
+        }
+    }
+    None
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -349,13 +390,23 @@ const MAKING: u8 = 3;
 /// the first minute and a half of the world ran at 0.5 to 1.6 s a frame,
 /// dropping up to 2,900 draws a frame (run shaders-1).
 /// `VICTORY_PIPELINE_SLOW=0`: in the order the title creates them, as before.
+pub fn pso_heavy_concurrency_cap(logical_cpus: usize) -> usize {
+    (logical_cpus / 4).clamp(1, 7)
+}
+
 fn slow_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
+        if let Some(cap) = std::env::var("VICTORY_PSO_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            cap.clamp(1, 16)
+        } else if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+            pso_heavy_concurrency_cap(cpus).min(worker_count(None, cpus))
         }
     })
 }

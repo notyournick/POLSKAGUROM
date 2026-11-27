@@ -377,6 +377,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    #[cfg(windows)]
+    victory_gpu::frame::finish_capture();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();

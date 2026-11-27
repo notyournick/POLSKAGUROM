@@ -28,6 +28,25 @@
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
 use crate::resource::BvhNodes;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DXR_HOIST_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether hardware DXR hoisting was requested by the host.
+pub fn dxr_hw_enabled() -> bool {
+    std::env::var_os("VICTORY_DXR_HW").is_some_and(|v| v == "1")
+}
+
+/// Number of node tests kept in software because a whole-ray hoist is unproven.
+pub fn dxr_hoist_skipped_count() -> u64 {
+    DXR_HOIST_SKIPPED.load(Ordering::Relaxed)
+}
+
+/// Reciprocal opcodes whose inverse-direction result a proven RayQuery hoist
+/// would not need. Callers must still prove that no other consumer uses it.
+pub fn is_rcp_redundant_for_rayquery(op_name: &str) -> bool {
+    matches!(op_name, "v_rcp_f32" | "v_rcp_f16")
+}
 
 #[cfg(test)]
 thread_local! {
@@ -76,7 +95,12 @@ impl<'a> Lower<'a> {
         else {
             unreachable!()
         };
-        if *a16 || *d16 || *tfe || *lwe || *dmask != 0xf {
+        if dxr_hw_enabled() {
+            // A single node test cannot be replaced by a whole TLAS query:
+            // keep its exact software semantics until the traversal is proven.
+            DXR_HOIST_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        if *d16 || *tfe || *lwe || *dmask != 0xf {
             return Err("a ray-tracing node test with 16-bit operands or a partial result");
         }
         let wide = inst.name() == "image_bvh64_intersect_ray";
@@ -89,7 +113,7 @@ impl<'a> Lower<'a> {
                 regs.extend((0..dwords).map(|k| reg + k));
             }
         }
-        if regs.len() != if wide { 12 } else { 11 } {
+        if regs.len() != (if *a16 { 8 } else { 11 }) + usize::from(wide) {
             return Err("a ray-tracing node test's operands");
         }
         let Operand::Vector { reg: dst, .. } = *data else {
@@ -123,11 +147,44 @@ impl<'a> Lower<'a> {
             x.push(self.i32_of(v)?);
         }
         let pointer = x[0];
+        if crate::emit::probe_rays() {
+            let c = self.cur;
+            let kind_mask = self.s.m.i32(6);
+            let box_kind = self.s.m.i32(4);
+            let kind = self.s.m.bin(c, Bin::And, pointer, kind_mask);
+            let is_box = self.s.m.cmp(c, pred::EQ, kind, box_kind);
+            let no_child = self.s.m.i32(bvh::NONE);
+            for (index, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let result = self.s.m.select(c, is_box, no_child, miss);
+                self.write(inst, Reg::V(dst + index as u8), result, guard);
+            }
+            return Ok(());
+        }
         let pointer_high = wide.then(|| x[1]);
-        let f: Vec<V> = x[1 + usize::from(wide)..]
-            .iter()
-            .map(|&v| self.as_float(v))
-            .collect();
+        let operands = &x[1 + usize::from(wide)..];
+        // Extent and origin stay float32. A16 packs the six direction and
+        // inverse-direction components consecutively, low half first.
+        let mut f: Vec<V> = operands[..4].iter().map(|&v| self.as_float(v)).collect();
+        if *a16 {
+            let shift = self.s.m.i32(16);
+            for &word in &operands[4..] {
+                let high = self.s.m.bin(self.cur, Bin::LShr, word, shift);
+                for half in [word, high] {
+                    let value = self.s.op(
+                        self.cur,
+                        "legacyF16ToF32",
+                        Attr::ReadNone,
+                        self.s.t.f32,
+                        131,
+                        &[half],
+                    );
+                    f.push(value);
+                }
+            }
+        } else {
+            f.extend(operands[4..].iter().map(|&v| self.as_float(v)));
+        }
         let ray = Ray {
             extent: f[0],
             origin: [f[1], f[2], f[3]],
@@ -464,6 +521,8 @@ impl<'a> Lower<'a> {
 
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
     /// four result dwords, made in the current block.
+    /// Precise vertex shears keep separate rounding: contraction into FMA
+    /// can change an edge-function sign and lose vertex-grazing hits.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -542,9 +601,13 @@ impl<'a> Lower<'a> {
         for r in p {
             let r = axes(self, r);
             let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
+            self.s.m.mark_precise(x);
             let x = self.s.m.bin(c, Bin::Sub, r[0], x);
+            self.s.m.mark_precise(x);
             let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
+            self.s.m.mark_precise(y);
             let y = self.s.m.bin(c, Bin::Sub, r[1], y);
+            self.s.m.mark_precise(y);
             let z = self.s.m.bin(c, Bin::Mul, sz, r[2]);
             sheared.push((x, y, z));
         }

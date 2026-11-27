@@ -303,9 +303,46 @@ fn ambient_file() -> Option<&'static std::path::PathBuf> {
     .as_ref()
 }
 
+/// Determines whether the ambient lighting stand-in (`VICTORY_AMBIENT` & `VICTORY_AMBIENT_AIR`)
+/// should execute on the current dispatch.
+/// Automatically disables ambient whenever real RTGI (`builder_active` or `dxr_tlas_live`)
+/// is running, and immediately restores ambient fallback if RT stops or falls back.
+pub fn should_run_ambient(
+    ambient_configured: bool,
+    builder_active: bool,
+    dxr_tlas_live: bool,
+    force_override: bool,
+) -> bool {
+    if !ambient_configured {
+        return false;
+    }
+    if force_override {
+        return true;
+    }
+    !(builder_active || dxr_tlas_live)
+}
+
+fn force_override() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_FORCE").is_some_and(|v| v == "1"))
+}
+
+fn dxr_tlas_live() -> bool {
+    crate::host::host()
+        .and_then(|h| h.dxr())
+        .and_then(|dxr| dxr.try_lock().ok())
+        .is_some_and(|e| e.is_tlas_live())
+}
+
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (ambient_file().is_some() || set() != Set::Off) && !crate::pipeline::builder_runs()
+    let configured = ambient_file().is_some() || set() != Set::Off;
+    should_run_ambient(
+        configured,
+        crate::pipeline::builder_runs(),
+        dxr_tlas_live(),
+        force_override(),
+    )
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -363,8 +400,45 @@ fn current_config() -> AmbientConfig {
     guard.current()
 }
 
+/// Time-based smoothing for the estimated indirect light. Zero or unset
+/// keeps the per-frame response. The third value is an optional duration
+/// in seconds for reducing the influence of the title's previous resolve.
+#[derive(Clone, Copy)]
+struct Settle {
+    ms: f32,
+    jump: f32,
+    fresh: f32,
+}
+
+fn settle() -> Option<Settle> {
+    static SETTLE: OnceLock<Option<Settle>> = OnceLock::new();
+    *SETTLE.get_or_init(|| {
+        let setting = std::env::var("VICTORY_AMBIENT_SETTLE").ok()?;
+        let mut values = setting.split(',').map(|v| v.trim().parse::<f32>().ok());
+        let ms = values.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
+        let jump = values.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0);
+        let fresh = values.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        tracing::info!(ms, jump, fresh, "time-based indirect lighting smoothing");
+        Some(Settle { ms, jump, fresh })
+    })
+}
+
+fn settle_delta_ms() -> f32 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.swap(now, Relaxed);
+    match now.saturating_sub(last) {
+        _ if last == 0 => 33.0,
+        0 => 1.0,
+        dt if dt > 1000 => 33.0,
+        dt => dt as f32,
+    }
+}
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -373,7 +447,8 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float jump;
+    float fresh; float dt;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -415,7 +490,11 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float recent = max(dot(now, LUMA), 1e-5);
+    float previous = max(dot(was.rgb, LUMA), 1e-5);
+    bool jumped = jump > 0.0 && max(recent / previous, previous / recent) > jump;
+    float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
 }
 #endif
 
@@ -559,7 +638,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
-    float top = max(dot(found, LUMA) * most, 1e-6);
+    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
+    float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     light[p] = pack(max(was, found));
@@ -689,7 +769,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = cfg.shade;
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -698,6 +778,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = cfg.air.to_bits();
+    if constant == 0.0 && let Some(settle) = settle() {
+        words[11] = settle.jump.to_bits();
+        words[12] = settle.fresh.to_bits();
+        if role == Role::Radiance {
+            let dt = settle_delta_ms();
+            words[8] = (1.0 - (-dt / settle.ms).exp()).to_bits();
+            words[13] = (dt / 1000.0).to_bits();
+        }
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -705,7 +794,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());

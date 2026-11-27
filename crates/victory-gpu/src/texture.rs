@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod delta;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -96,6 +97,7 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    delta: Mutex<Option<delta::Plan>>,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -163,6 +165,12 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
+/// Distinguish a title-memory upload from a copy of the card-written alias.
+fn list_alias_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_ALIAS_EXACT").is_some_and(|value| value == "1"))
+}
+
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
@@ -275,6 +283,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
+    let exact = list_alias_exact();
+    let already_copied = if exact { list.aliased_from(to, from) } else { !first };
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
@@ -289,10 +299,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
         before
     });
-    if !first && before.is_none() {
+    if already_copied && before.is_none() {
         return true;
     }
     card_writes(list, placed, to, None);
+    if exact {
+        list.note_texture_alias(to, from);
+    }
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -480,6 +493,9 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
+        if self._piece.is_none() && self.bytes > 0 {
+            crate::mapped_owners::record_free(crate::mapped_owners::OwnerKind::UploadBuffer, self.bytes);
+        }
     }
 }
 
@@ -527,7 +543,7 @@ pub(crate) fn staging_effective_idle_ms(base_idle_ms: u64, live_bytes: u64, pres
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let pressured = crate::residency::pressured();
+    let pressured = crate::residency::pressured() || crate::residency::shared_vram_pressured();
     let live_bytes = live_staging_bytes();
     {
         let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -559,7 +575,7 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
-    if pressured || live_staging_bytes() >= (512 << 20) {
+    if pressured || live_staging_bytes() >= (256 << 20) {
         let dropped = {
             let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *scratch)
@@ -574,6 +590,9 @@ static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::ne
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
+    if delta::on() && let Some(copy) = crate::resource::made_copy(resource) {
+        delta::forget(copy.serial);
+    }
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default).insert(resource as usize)
@@ -860,6 +879,22 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
+    if delta::on() {
+        let mut pending = staging.delta.lock().unwrap_or_else(|e| e.into_inner());
+        if picking.is_some() && !baking && staging.once.load(Relaxed)
+            && !staging.on_demand && !staging.uploaded.load(Relaxed)
+        {
+            if pending.is_none()
+                && let Some(spans) =
+                    delta::spans(&staging.layout, (0..staging.footprints.len()).map(|i| staging.part(i)), staging.read)
+            {
+                *pending = Some(delta::plan(copy.serial, staging.memory, spans));
+            }
+        } else if pending.is_none() {
+            delta::forget(copy.serial);
+        }
+        delta::line();
+    }
     record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
@@ -916,7 +951,15 @@ fn record_upload(
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    let skip: Vec<bool> = if delta::on() {
+        let pending = staging.delta.lock().unwrap_or_else(|e| e.into_inner());
+        pending.as_ref().filter(|plan| plan.any_skipped())
+            .map(|plan| (0..staging.footprints.len()).map(|i| plan.skips(i)).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if crate::pool::on() && !staging.uploaded.load(Relaxed) && skip.is_empty() {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -932,8 +975,14 @@ fn record_upload(
         unsafe { list.list.ResourceBarrier(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
+    if list_alias_exact() {
+        list.clear_texture_alias(texture);
+    }
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
+        if skip.get(i) == Some(&true) {
+            continue;
+        }
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
@@ -1088,6 +1137,9 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 /// other order than recorded, lose the first one's write under the zeros
 /// of the other; so does an upload recorded and not yet submitted.
 pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resource, level: Option<u32>) {
+    if list_alias_exact() {
+        list.clear_texture_alias(texture);
+    }
     let Some(on_demand) = crate::resource::host_tiled(resource) else {
         return;
     };
@@ -1245,7 +1297,13 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
+        let mut hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
+        if delta::on()
+            && let Some(plan) = self.delta.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && !delta::settle(plan, self.memory as u64)
+        {
+            hash = None;
+        }
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
     }
 
@@ -1535,6 +1593,7 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        let mut pending = delta::on().then(|| self.delta.lock().unwrap_or_else(|e| e.into_inner()));
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -1544,6 +1603,11 @@ impl Staging {
             // block of the pool goes on with another texture's.
             let len = (pitch * rows as usize * f.Depth as usize)
                 .min(self.bytes.saturating_sub(footprint.Offset) as usize);
+            if let Some(plan) = pending.as_deref_mut().and_then(Option::as_mut)
+                && !delta::detiled(plan, i, tiled, len as u64)
+            {
+                continue;
+            }
             // SAFETY: the subresource's part of the mapped staging buffer.
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
@@ -1962,6 +2026,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        delta: Mutex::new(None),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

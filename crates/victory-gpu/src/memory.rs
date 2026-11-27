@@ -1291,9 +1291,12 @@ mod dump {
 
 /// Non-blocking DXR 1.1 BVH capture hook invoked before compute dispatches when
 /// `VICTORY_DXR_HW=1`.
+/// This best-effort hook does not guarantee TLAS readiness (including on lock
+/// contention). Consumers must check `DxrHostEngine::effective_tlas_gpu_va`
+/// afterwards and skip hardware ray queries when it returns `None`.
 pub(crate) fn dxr_on_dispatch(
     host: &crate::host::Host,
-    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    list: &crate::host::HostList,
     addresses: &[u64],
     is_builder: bool,
     uses_bvh: bool,
@@ -1301,6 +1304,10 @@ pub(crate) fn dxr_on_dispatch(
 ) {
     const MAX_DXR_CANDIDATE_BYTES: usize = 4 * 1024 * 1024;
     const MAX_DXR_CANDIDATES_PER_DISPATCH: usize = 8;
+    static DXR_FIRST_ACTIVITY_LOGGED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static DXR_DUMMY_FAILURE_LOGGED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     static LAST_DXR_HOUSEKEEPING_FRAME: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
 
@@ -1313,6 +1320,24 @@ pub(crate) fn dxr_on_dispatch(
     let Ok(mut engine) = dxr.try_lock() else {
         return;
     };
+
+    match list.with_dxr_recording(|recording| engine.ensure_dummy_tlas_recorded(recording, &list.list)) {
+        Ok(_) => {
+            DXR_DUMMY_FAILURE_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        Err(error) => {
+            if !DXR_DUMMY_FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    ?error,
+                    frame_index,
+                    tlas_ready = engine.effective_tlas_gpu_va().is_some(),
+                    "dxr: dummy TLAS initialization failed; consumers must check TLAS readiness"
+                );
+            }
+            // Keep capturing: a real TLAS may still establish readiness below.
+            // No failed dummy allocation is exposed through the VA accessor.
+        }
+    }
 
     let mut seen = [0u64; MAX_DXR_CANDIDATES_PER_DISPATCH];
     let mut inspected = 0usize;
@@ -1347,7 +1372,8 @@ pub(crate) fn dxr_on_dispatch(
         }
 
         if parsed.is_bottom_level() {
-            if engine.lookup_blas(addr).is_some() {
+            let is_dynamic = crate::dxr::rdna_bvh::is_dynamic_bvh(&parsed) || is_builder;
+            if list.with_dxr_recording(|recording| engine.reuse_blas_recorded(recording, addr, frame_index, is_dynamic)) {
                 continue;
             }
             if !crate::texture::committed(ptr, total_bytes) {
@@ -1355,24 +1381,28 @@ pub(crate) fn dxr_on_dispatch(
             }
             let mut buf = vec![0u8; total_bytes];
             crate::host::copy_mapped(buf.as_mut_ptr(), ptr, total_bytes, false);
-            let _ = engine.ingest_rdna_blas(list, addr, &buf, false, frame_index);
+            let _ = list.with_dxr_recording(|recording|
+                engine.ingest_rdna_blas_recorded(recording, &list.list, addr, &buf, is_dynamic, frame_index));
         } else {
-            if engine.stats().blas_count == 0 {
-                continue;
-            }
             if !crate::texture::committed(ptr, total_bytes) {
                 continue;
             }
             let mut buf = vec![0u8; total_bytes];
             crate::host::copy_mapped(buf.as_mut_ptr(), ptr, total_bytes, false);
-            let _ = engine.ingest_rdna_tlas(list, &buf, true);
+            let _ = list.with_dxr_recording(|recording|
+                engine.ingest_rdna_tlas_recorded(recording, &list.list, &buf, true));
         }
     }
 
+    let stats = engine.stats();
+    let first_activity = (stats.blas_count > 0 || stats.tlas_builds > 0)
+        && !DXR_FIRST_ACTIVITY_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
     let last = LAST_DXR_HOUSEKEEPING_FRAME.load(std::sync::atomic::Ordering::Relaxed);
     if frame_index.saturating_sub(last) >= 300 {
         LAST_DXR_HOUSEKEEPING_FRAME.store(frame_index, std::sync::atomic::Ordering::Relaxed);
         engine.trim_unused(frame_index, 600);
+        tracing::info!("{}", engine.format_stats_line());
+    } else if first_activity {
         tracing::info!("{}", engine.format_stats_line());
     }
 }

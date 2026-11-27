@@ -304,6 +304,11 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // Detached recordings have moved out of this exclusively owned wrapper.
+            // SAFETY: the final translator/queue reference is gone.
+            let back = unsafe { &*(inner.back as *const List) };
+            if let Some(host) = &back.host { host.cancel_dxr_recording(); }
+            for part in &back.earlier { part.host.cancel_dxr_recording(); }
             held(&BACKS).push(inner.back);
         }
     }

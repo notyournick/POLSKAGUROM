@@ -1172,17 +1172,23 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
 }
 
 pub(super) fn host_max_wave() -> u32 {
-    #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
         return lanes;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
 thread_local! {
-    /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
+    /// A thread-local host wave size override (used by `with_host_max_wave`).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn with_host_max_wave<T>(lanes: u32, f: impl FnOnce() -> T) -> T {
+    let prev = TEST_HOST_WAVE.get();
+    TEST_HOST_WAVE.set(Some(lanes));
+    let res = f();
+    TEST_HOST_WAVE.set(prev);
+    res
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1448,8 +1454,6 @@ impl<'a> Lower<'a> {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
@@ -1492,8 +1496,13 @@ impl<'a> Lower<'a> {
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
-                                exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                let extra = 2 * group.div_ceil(64);
+                                if let Ok(total) = super::shader::check_lds_budget(s.lds_dwords, extra) {
+                                    exchange = Some((s.lds_dwords, group <= 32, all));
+                                    s.lds_dwords = total;
+                                } else {
+                                    s.lds_dwords = super::shader::MAX_HOST_LDS_DWORDS + 1;
+                                }
                             }
                         }
                     }
@@ -1539,8 +1548,12 @@ impl<'a> Lower<'a> {
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                if let Ok(total) = super::shader::check_lds_budget(s.lds_dwords, 1) {
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords = total;
+                } else {
+                    s.lds_dwords = super::shader::MAX_HOST_LDS_DWORDS + 1;
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -4640,6 +4653,17 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        // A single straight-line primitive export already writes every slot.
+        // Emitting a degenerate triangle first can hide that export on WARP.
+        if threads == mesh.max_primitives && self.x.p.blocks.len() == 1 {
+            let mut exports = self.x.io.exports.iter().filter(|export| export.target == Target::Primitive);
+            if let Some(export) = exports.next()
+                && exports.next().is_none()
+                && self.x.st.guards[export.site.0][export.site.1].is_none()
+            {
+                return Ok(());
+            }
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -4972,11 +4996,6 @@ impl<'a> Lower<'a> {
             // host (it left through a branch, not a guard) is read as the
             // host gives it; the console reads 0.
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
-                // a console wave of 64 run as two host waves: the lane named
-                // may be in the other one
-                return Err("a lane permute across two host waves");
-            }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
             let o = self.s.m.i32(offset);
@@ -4995,6 +5014,43 @@ impl<'a> Lower<'a> {
             let r = self.read_lane(x, src);
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
+        if name == "ds_permute_b32" {
+            // Forward permute within the 32-lane host wave (RDNA2 intra-half):
+            // each lane L receives x from the highest-numbered active lane i
+            // whose dst_lane == L, or 0 if no active lane targets L.
+            self.cross_lane(false)?;
+            let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
+            let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
+            let o = self.s.m.i32(offset);
+            let at = self.s.m.bin(c, Bin::Add, at, o);
+            let two = self.s.m.i32(2);
+            let dst_lane = self.s.m.bin(c, Bin::LShr, at, two);
+            let last = self.s.m.i32(self.wave() - 1);
+            let dst_lane = self.s.m.bin(c, Bin::And, dst_lane, last);
+            let my_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[]);
+            let zero = self.s.m.i32(0);
+            let active_u32 = match guard {
+                Some(g) => {
+                    let one = self.s.m.i32(1);
+                    self.s.m.select(c, g, one, zero)
+                }
+                None => self.s.m.i32(1),
+            };
+            let mut acc = zero;
+            for i in 0..self.wave() {
+                let idx = self.s.m.i32(i);
+                let cand_dst = self.read_lane(dst_lane, idx);
+                let cand_val = self.read_lane(x, idx);
+                let cand_act = self.read_lane(active_u32, idx);
+                let act_ok = self.s.m.cmp(c, pred::NE, cand_act, zero);
+                let dst_ok = self.s.m.cmp(c, pred::EQ, cand_dst, my_lane);
+                let hit = self.s.m.bin(c, Bin::And, act_ok, dst_ok);
+                acc = self.s.m.select(c, hit, cand_val, acc);
+            }
+            let reg = dst_reg.ok_or("a permute result")?;
+            self.write(inst, Reg::V(reg), acc, guard);
             return Ok(());
         }
         if self.s.lds_dwords == 0 {
@@ -6226,13 +6282,26 @@ impl<'a> Lower<'a> {
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            // (Renderer port 5: the twin of a constant buffer's slot is a
+            // raw view of its bytes, read as one.)
+            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+            let h = if as_raw {
+                self.handle(site, src, false, (11, 0))?
+            } else {
+                self.handle(site, src, false, (13, 0x1_0000))?
+            };
             let mut both = Vec::new();
+            let dwords = if as_raw { self.raw_dwords(h, addr, raw.len() as u32) } else { Vec::new() };
             for (k, &r) in raw.iter().enumerate() {
                 let b = self.cur;
-                let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
+                let x = match dwords.get(k) {
+                    Some(&x) => x,
+                    None => {
+                        let off = self.s.m.i32(4 * k as u32);
+                        let a = self.s.m.bin(b, Bin::Add, addr, off);
+                        self.cbuffer_dword(h, a)
+                    }
+                };
                 both.push((x, r));
             }
             let both = self.end_guarded(at, &both);
@@ -6285,6 +6354,12 @@ impl<'a> Lower<'a> {
                     let sane = self.s.m.cmp(c, pred::IULT, x, most);
                     x = self.s.m.select(c, sane, x, zero);
                 }
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
+        if let Some(h) = self.constants_raw(site, src)? {
+            for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -6756,6 +6831,62 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`, [`super::shader::constants_raw`]):
+    /// the handle a constant buffer `src` is read through as raw bytes, or
+    /// `None` to read it as a constant buffer, as before.
+    ///
+    /// The console takes constant buffers on 16 bytes, the host on 256: the
+    /// layer copied each one the title's tables name into upload memory of
+    /// its own at every submission (some 23,000 a frame of the city, out of
+    /// the title's graphics memory, which renderer port 1 has the card read
+    /// in place), and each root one not on 256 bytes (64 KiB each). A raw
+    /// view starts on 16 bytes and a root SRV anywhere on 4, so read so the
+    /// card can take the title's bytes where they are:
+    /// - a table's (or one picked from the view heap): through the raw twin
+    ///   of its slot ([`super::shader::raw_views`]), which the host makes a
+    ///   raw view of the same bytes; a twin's reads end where the view does,
+    ///   as a constant buffer's do;
+    /// - a root one: as the root SRV `t<slot>` in [`super::shader::ROOT_CBV_SPACE`],
+    ///   which the host binds at the title's address like any root SRV.
+    ///
+    /// Anything else (a descriptor built otherwise, or chosen between kinds of
+    /// parameter) stays a constant buffer.
+    fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<V>, Why> {
+        if !super::shader::constants_raw() {
+            return Ok(None);
+        }
+        if let Source::Built { address, .. } = src {
+            if self.root_copy.is_some() {
+                return Ok(None);
+            }
+            let Some(&rp) = self.x.native.layout.get(address.param) else {
+                return Ok(None);
+            };
+            let kind = self.x.native.used.iter().find(|u| u.user_data == rp.user_data).map(|u| u.kind);
+            if rp.root == RootType::Descriptor && matches!(kind, Some(ResourceType::Cbv) | None) {
+                return Ok(Some(self.s.root_srv_handle(rp.slot)));
+            }
+            return Ok(None);
+        }
+        if super::shader::raw_views() == 0 {
+            return Ok(None);
+        }
+        let x = self.x;
+        let scalar = &self.scalar;
+        let through_heap = src.leaves().iter().all(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => scalar
+                .get(load)
+                .and_then(|a| x.native.layout.get(a.param))
+                .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap)),
+            _ => false,
+        });
+        if !through_heap {
+            return Ok(None);
+        }
+        // (Raw, so `raw_twin` gives the twin's index.)
+        Ok(Some(self.handle(site, src, false, (11, 0))?))
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -8766,7 +8897,9 @@ impl<'a> Lower<'a> {
                     }
                     if self.exchange.as_ref().is_some_and(|e| e.1) {
                         // a group of 32 or fewer: the lane is in this host wave
-                        let r = self.read_lane(a, lane);
+                        let k31 = self.s.m.i32(31);
+                        let masked = self.s.m.bin(self.cur, Bin::And, lane, k31);
+                        let r = self.read_lane(a, masked);
                         return int(self, r);
                     }
                     // the lane that holds it may be in the other host wave: it gives it through LDS
@@ -8775,6 +8908,8 @@ impl<'a> Lower<'a> {
                         return Err("a lane read where not every lane runs");
                     }
                     let cl = self.console_lane();
+                    let k63 = self.s.m.i32(63);
+                    let lane = self.s.m.bin(self.cur, Bin::And, lane, k63);
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
                     let k = self.exchange_pair(slot);
                     let at = self.begin_guarded(Some(is));
@@ -8789,6 +8924,8 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     return int(self, r);
                 }
+                let kmask = self.s.m.i32(self.wave() - 1);
+                let lane = self.s.m.bin(self.cur, Bin::And, lane, kmask);
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
@@ -8806,10 +8943,21 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
+                let mask = if self.local && self.local_any {
+                    31
+                } else if self.x.native.wave64 {
+                    63
+                } else {
+                    31
+                };
+                let kmask = self.s.m.i32(mask);
+                let lane = self.s.m.bin(c, Bin::And, lane, kmask);
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                // v_writelane_b32 ignores EXEC on RDNA2 (compilers spill SGPRs into inactive lanes).
+                self.write(inst, Reg::V(reg), r, None);
+                Ok(())
             }
             "v_readfirstlane_b32"
                 if inst
@@ -11720,7 +11868,11 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            let raw = self.constants_raw(site, src)?;
+            let h = match raw {
+                Some(h) => h,
+                None => self.handle(site, src, false, (13, 0x1_0000))?,
+            };
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -11735,7 +11887,10 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = self.cbuffer_dword(h, a);
+                let x = match raw {
+                    Some(_) => self.raw_dwords(h, a, 1)[0],
+                    None => self.cbuffer_dword(h, a),
+                };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -12112,6 +12267,30 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Keeps non-finite floats out of colour histories without modifying integer targets.
+    fn finite_colour(&mut self, colour: V) -> V {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1")) {
+            return colour;
+        }
+
+        let c = self.cur;
+        let bits = self.as_int(colour);
+        let magnitude = self.s.m.i32(0x7fff_ffff);
+        let abs = self.s.m.bin(c, Bin::And, bits, magnitude);
+        let infinity = self.s.m.i32(f32::INFINITY.to_bits());
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, infinity);
+        let inf = self.s.m.cmp(c, pred::EQ, abs, infinity);
+        let sign_bit = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+        let max_half = self.s.m.i32(65_504f32.to_bits());
+        let bounded_inf = self.s.m.bin(c, Bin::Or, sign, max_half);
+        let finite = self.s.m.select(c, inf, bounded_inf, bits);
+        let zero = self.s.m.i32(0);
+        let clean = self.s.m.select(c, nan, zero, finite);
+        self.as_float(clean)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -12314,6 +12493,7 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            let float_colour = el.kind == 16 && el.comp == 9;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -12325,6 +12505,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let x = if float_colour { self.finite_colour(x) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

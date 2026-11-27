@@ -502,15 +502,126 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+#[cfg(windows)]
+pub use make::pso_heavy_concurrency_cap;
+
+#[cfg(not(windows))]
+pub fn pso_heavy_concurrency_cap(logical_cpus: usize) -> usize {
+    (logical_cpus / 4).clamp(1, 7)
+}
+
+pub fn is_valid_dxbc_bytecode(bytes: &[u8]) -> bool {
+    if bytes.len() < 32 || &bytes[0..4] != b"DXBC" {
+        return false;
+    }
+    let total_size = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    total_size >= 32 && (total_size as usize) <= bytes.len()
+}
+
+pub fn format_drop_summary(counts: &[(String, u64)], limit: usize) -> String {
+    if counts.is_empty() || limit == 0 {
+        return "none".to_string();
+    }
+    let mut sorted = counts.to_vec();
+    sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    sorted
+        .into_iter()
+        .take(limit)
+        .map(|(reason, count)| format!("{reason}={count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(windows)]
+fn record_release_drop(this: This) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| !std::env::var_os("VICTORY_LOG_DROPS").is_some_and(|v| v == "0")) {
+        return;
+    }
+
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST_LOG_SECS: AtomicU64 = AtomicU64::new(0);
+    static RELEASE_DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+    let reason = if this.is_null() {
+        "no pipeline set".to_string()
+    } else {
+        let p = pipeline(this);
+        p.shaders
+            .iter()
+            .map(|sh| format!("{} {}", sh.stage, sh.hash))
+            .collect::<Vec<_>>()
+            .join("+")
+    };
+
+    {
+        let mut guard = RELEASE_DROPS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.contains_key(&reason) || map.len() < 64 {
+            *map.entry(reason).or_default() += 1;
+        } else {
+            *map.entry("<other>".to_string()).or_default() += 1;
+        }
+    }
+
+    let now_secs = START.get_or_init(Instant::now).elapsed().as_secs();
+    let last = LAST_LOG_SECS.load(Ordering::Relaxed);
+    if now_secs.saturating_sub(last) >= 10
+        && LAST_LOG_SECS
+            .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let drained = RELEASE_DROPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(map) = drained {
+            let counts: Vec<(String, u64)> = map.into_iter().collect();
+            let total_drops: u64 = counts.iter().map(|(_, c)| *c).sum();
+            if total_drops > 0 {
+                let summary = format_drop_summary(&counts, 10);
+                tracing::info!(
+                    total_drops,
+                    top = %summary,
+                    "dropped draws/dispatches by pipeline (10s window)"
+                );
+            }
+        }
+    }
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 #[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
+        record_release_drop(this);
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let pso = make::ready(&pipeline(this).host);
+    if pso.is_none() {
+        record_release_drop(this);
+    }
+    pso
+}
+
+#[cfg(windows)]
+pub(crate) use make::target_variants;
+
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for<'a>(this: This, formats: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
+    if this.is_null() || !target_variants() {
+        return host_pipeline(this);
+    }
+    let result = make::ready_for_targets(&pipeline(this).host, formats);
+    if result.is_none() {
+        record_release_drop(this);
+    }
+    result
 }
 
 /// Host pipelines queued and not made yet.

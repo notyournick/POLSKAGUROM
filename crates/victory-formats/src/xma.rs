@@ -213,9 +213,11 @@ impl Bits<'_> {
         if n == 0 {
             return 0;
         }
-        let v = self.peek32() >> (32 - n);
-        self.pos += n as usize;
-        v
+        let width = n.min(u32::BITS);
+        self.pos = self.pos.saturating_add((n - width) as usize);
+        let value = self.peek32() >> (u32::BITS - width);
+        self.pos = self.pos.saturating_add(width as usize);
+        value
     }
 
     fn bit(&mut self) -> bool {
@@ -223,7 +225,12 @@ impl Bits<'_> {
     }
 
     fn signed(&mut self, n: u32) -> i32 {
-        ((self.read(n) << (32 - n)) as i32) >> (32 - n)
+        if n == 0 {
+            return 0;
+        }
+        let value = self.read(n);
+        let shift = u32::BITS.saturating_sub(n);
+        ((value << shift) as i32) >> shift
     }
 
     fn consumed(&self) -> usize {
@@ -1179,6 +1186,21 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bit_reader_handles_boundary_widths() {
+        let data = [0x91, 0x89, 0xab, 0xcd, 0xef];
+        let mut bits = Bits { data: &data, pos: 0, end: 40 };
+        assert_eq!(bits.signed(0), 0);
+        assert_eq!(bits.consumed(), 0);
+        assert_eq!(bits.signed(1), -1);
+        bits.pos = 0;
+        assert_eq!(bits.read(40), 0x89ab_cdef);
+        assert_eq!(bits.consumed(), 40);
+        bits.pos = 8;
+        assert_eq!(bits.signed(32), 0x89ab_cdef_u32 as i32);
+        assert_eq!(bits.consumed(), 40);
+    }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {

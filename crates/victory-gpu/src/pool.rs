@@ -42,13 +42,15 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
+    let shared_spill = crate::residency::shared_vram_pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    let tex_limit = if shared_spill { 1 } else { limit };
+    SPARES.store(tex_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        pool.reclaim(tick, tex_limit, true);
         for (idx, block) in pool.blocks.iter().enumerate() {
             if let Some(block) = block
                 && block.free.whole(BLOCK)
@@ -61,19 +63,32 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = staging_spare_limit(limit, pressure, crate::residency::critical_commit());
+        let staging_limit = staging_spare_limit(
+            limit,
+            pressure || shared_spill,
+            crate::residency::critical_commit(),
+        );
         pool.reclaim(tick, staging_limit, true);
     }
 }
 
-pub(crate) fn spares_for(memory: Option<[u64; 4]>, keep: bool) -> usize {
+pub fn spares_for(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 75 => SPARE_KEPT,
+        Some([budget, used, _shared_budget, shared_used]) => {
+            if shared_used >= 512 * (1 << 20) {
+                return SPARE;
+            }
+            if keep && u128::from(used) * 100 < u128::from(budget) * 75 {
+                SPARE_KEPT
+            } else {
+                SPARE
+            }
+        }
         _ => SPARE,
     }
 }
 
-pub(crate) fn staging_spare_limit(base_limit: usize, pressured: bool, critical_commit: bool) -> usize {
+pub fn staging_spare_limit(base_limit: usize, pressured: bool, critical_commit: bool) -> usize {
     if critical_commit {
         0
     } else if pressured {
@@ -113,9 +128,21 @@ pub(crate) fn on() -> bool {
 /// `indirect::tests::new_blocks_under_readers` never loses it). A block that
 /// every submission begun before its making has left behind ([`Ripe`]) has
 /// no such lists: pieces are cut from those first.
+pub fn default_ripe_blocks(env_val: Option<&str>, limited_ram: bool) -> usize {
+    match env_val.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.clamp(0, 16),
+        None => if limited_ram { 4 } else { 12 },
+    }
+}
+
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        default_ripe_blocks(
+            std::env::var("VICTORY_RIPE_BLOCKS").ok().as_deref(),
+            crate::residency::limited_host_ram(),
+        )
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -359,9 +386,23 @@ impl<B: Clone> Pool<B> {
 
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
-struct Upload(ID3D12Resource, *mut u8);
+struct Upload(std::sync::Arc<UploadInner>);
+
+struct UploadInner {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
+
+impl Drop for UploadInner {
+    fn drop(&mut self) {
+        crate::mapped_owners::record_free(crate::mapped_owners::OwnerKind::TextureStaging, BLOCK);
+    }
+}
+
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
-unsafe impl Send for Upload {}
+unsafe impl Send for UploadInner {}
+// SAFETY: as above.
+unsafe impl Sync for UploadInner {}
 
 /// A tracked texture heap registered with `residency` for safe VRAM eviction.
 #[derive(Clone)]
@@ -406,8 +447,34 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        // Host lists keep their staging allocation until reset, after the
+        // GPU submission. Only the additional staging delay is tunable.
+        lock(&STAGING).resting.push_back((now().saturating_add(staging_rest()), self.0));
     }
+}
+
+fn staging_rest() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_REST_MS").ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(REST)
+    })
+}
+
+/// Parses `VICTORY_STAGING_CAP_MB` (default: 512 MiB on <= 32 GiB RAM, 1024 MiB otherwise; clamp 128..=2048).
+pub fn parse_staging_cap_mb(env_val: Option<&str>, limited_ram: bool) -> u64 {
+    env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(if limited_ram { 512 } else { 1024 }, |mb| mb.clamp(128, 2048))
+}
+
+fn staging_cap_bytes() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let env_val = std::env::var("VICTORY_STAGING_CAP_MB").ok();
+        parse_staging_cap_mb(env_val.as_deref(), crate::residency::limited_host_ram()) << 20
+    })
 }
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
@@ -418,7 +485,9 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let mut staging_pool = lock(&STAGING);
+    let live_blocks = staging_pool.blocks();
+    let (piece, memory, again) = staging_pool.take(bytes, 512, now(), || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -426,20 +495,25 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        if (crate::residency::pressured() || crate::residency::shared_vram_pressured())
+            && (live_blocks as u64 + 1) * BLOCK > staging_cap_bytes()
+        {
+            return None;
+        }
+        let (buffer, data) = host.upload_buffer_for(BLOCK, crate::mapped_owners::OwnerKind::TextureStaging)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
+        Some(Upload(std::sync::Arc::new(UploadInner { buffer, data })))
     })?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
-    let data = unsafe { memory.1.add(piece.start as usize) };
+    let data = unsafe { memory.0.data.add(piece.start as usize) };
     if again {
         // What is not detiled into it (an unmapped texture) uploads zeros,
         // as from a buffer of its own.
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    Some((owned, memory.0.buffer.clone(), piece.start, data))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
