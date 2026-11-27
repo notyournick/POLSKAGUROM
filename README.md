@@ -71,7 +71,7 @@ One local run per configuration on a Core Ultra 7 270K Plus, RTX 5060 Ti 16 GB a
 | Peak dedicated VRAM | **4,574 MB** | 4,606 MB |
 | Peak private process RAM | 18,788 MB | **18,669 MB** |
 
-Draw counts differed between captures, so the table shows the observed run-to-run change. The Guard + Journal run still recorded a 3.24-second stall outside steady gameplay and a low of 199 MB of available system RAM. Metallic-looking character materials remain an open rendering issue.
+Draw counts differed between captures, so the table shows the observed run-to-run change. The Guard + Journal run still recorded a 3.24-second stall outside steady gameplay and a low of 199 MB of available system RAM.
 
 ## Credits
 
