@@ -47,6 +47,14 @@
   [ValidateRange(-1,2500)][int]$StagingRestMs = -1,
   [ValidateRange(-1,10000)][int]$BakeTexturesMs = -1,
   [switch]$FrameCapture,
+  [switch]$PortGuard,
+  [switch]$PortJournal,
+  [switch]$PortDescriptors,
+  [switch]$PortCbv,
+  [switch]$PortConstants,
+  [string]$AmbientSettle = '',
+  [string]$FrameIntervalMs = '',
+  [switch]$KbmGta,
   [switch]$PrepareOnly,
   [switch]$WarmShadersOnly
 )
@@ -120,6 +128,17 @@ $env:VICTORY_LEVELS_ON_DEMAND   = if ($LevelsOnDemand) { $LevelsOnDemand } elsei
 $env:VICTORY_CARD_BUFFERS_MIN_KB = "64"
 $env:VICTORY_D3D12_DRED         = "light"
 if ($FrameCapture) { $env:VICTORY_PRESENT_TIMES = $presentCsv }
+if ($PortGuard) { $env:VICTORY_PORT_GUARD = '1' }
+if ($PortJournal) { $env:VICTORY_PORT_JOURNAL = '1' }
+if ($PortDescriptors) { $env:VICTORY_PORT_DESCRIPTORS = '1' }
+if ($PortCbv) {
+  $env:VICTORY_PORT_CBV = '1'
+  if (!$PortConstants) { $env:VICTORY_PORT_CBV_PLACE = '0' }
+}
+if ($PortConstants) { $env:VICTORY_PORT_CONSTANTS = '1' }
+if ($AmbientSettle) { $env:VICTORY_AMBIENT_SETTLE = $AmbientSettle }
+if ($FrameIntervalMs) { $env:VICTORY_FRAME_INTERVAL_MS = $FrameIntervalMs }
+if ($KbmGta) { $env:VICTORY_KBM_GTA = '1' }
 
 # Explicit component switches allow one-at-a-time follow-up runs.
 if (!$TableMemo -and $Integrated) { $TableMemo = 'verify' }
@@ -266,6 +285,7 @@ if ($PrepareOnly) {
   if ($env:VICTORY_STAGING_REST_MS) { Write-Host "StagingRestMs=$env:VICTORY_STAGING_REST_MS" }
   if ($env:VICTORY_BAKE_TEXTURES_MS) { Write-Host "BakeTexturesMs=$env:VICTORY_BAKE_TEXTURES_MS" }
   if ($FrameCapture) { Write-Host "Present timing CSV: $presentCsv" }
+  Get-ChildItem Env:VICTORY_PORT_*,Env:VICTORY_AMBIENT_SETTLE,Env:VICTORY_FRAME_INTERVAL_MS,Env:VICTORY_KBM_GTA -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "$($_.Name)=$($_.Value)" }
   & $exe --version
   exit $LASTEXITCODE
 }

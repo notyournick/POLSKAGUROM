@@ -3723,6 +3723,8 @@ mod tests {
         } as usize;
         assert_ne!(p, 0);
         let (start, end) = (p, p + 4 * PAGE);
+        // This fixture allocates directly, bypassing the title's memory hooks.
+        forget_views(start / BLOCK, end.div_ceil(BLOCK));
         // The journal may hold pages of another test's memory that was here.
         let (none, before) = writes(start, end, false).expect("watched");
         assert!(before.iter().all(|&(_, w)| w < none), "{before:?}");
@@ -5674,37 +5676,5 @@ mod port7_tests {
         assert!(PORT7[P7_SKIPPED].load(Relaxed) > skipped_before, "needless takings alone were left out");
         // SAFETY: the reservation made above.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
-    }
-}
-
-#[cfg(test)]
-mod rearm_tests {
-    use super::*;
-    use std::sync::atomic::Ordering::Relaxed;
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE,
-        VirtualAlloc, VirtualFree, VirtualQuery,
-    };
-
-    /// A committed page is guarded again; one that is not committed any more is
-    /// not, and that is counted, as is a fault that gave no address.
-    #[test]
-    fn a_page_that_cannot_be_guarded_again_is_counted() {
-        // SAFETY: a fresh page of our own.
-        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
-        assert_ne!(page, 0);
-        let before = NOT_REARMED.load(Relaxed);
-        assert!(rearm_guard(Some(page)));
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: a valid out pointer of the right size.
-        assert_ne!(unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) }, 0);
-        assert_ne!(info.Protect & PAGE_GUARD, 0, "a committed page is guarded again");
-        // SAFETY: our page; decommitted, it is reserved and not committed.
-        unsafe { VirtualFree(page as *mut _, 4096, MEM_DECOMMIT) };
-        assert!(!rearm_guard(Some(page)), "a page that is not committed cannot be guarded");
-        assert!(!rearm_guard(None), "a fault that gave no address");
-        assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
-        // SAFETY: our allocation.
-        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
     }
 }

@@ -206,12 +206,23 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     }
     match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
         Ok(heap) => {
+            // SAFETY: the heap was just opened and is live.
+            let properties = unsafe { heap.GetDesc() }.Properties;
+            if properties.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+                || properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0
+            {
+                drop(heap);
+                unmap();
+                return Err((5, "the opened heap does not report write-back system memory".to_owned()));
+            }
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
                 section = format_args!("{section:#x}"),
                 offset = format_args!("{offset:#x}"),
                 view = format_args!("{view:#x}"),
+                cpu_page_property = properties.CPUPageProperty.0,
+                memory_pool = properties.MemoryPoolPreference.0,
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
             // shortcut: the view stays mapped for good (the heap holds its
@@ -388,11 +399,10 @@ mod tests {
             assert_eq!(second.bias, 0);
             // The title's views may change under the heap.
             drop((placed, second));
-            forget(base as usize, 8 * K);
+            crate::watch::title_memory_freed(base as usize, 8 * K);
             for view in views {
                 assert!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER) != 0, "the title's own view can be unmapped");
             }
-            crate::inplace::views_gone(base as usize, 8 * K);
             mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);

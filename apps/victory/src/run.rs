@@ -179,7 +179,11 @@ pub fn run(
         let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
-        victory_hle::port_descriptors::hooked(image.base(), size, patched);
+        if patched == SITES.len() {
+            victory_hle::port_descriptors::hooked(image.base(), size, patched);
+        } else {
+            tracing::warn!(patched, expected = SITES.len(), "descriptor hook coverage is incomplete; using the descriptor scan");
+        }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
