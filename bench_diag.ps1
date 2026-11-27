@@ -495,7 +495,9 @@ if (Test-Path -LiteralPath $log) {
     if ($steady.Count -gt 0) {
       $avg = { param($col) [math]::Round(($steady | Measure-Object -Property $col -Average).Average, 2) }
       $sortedFps = @($steady | ForEach-Object { $_.fps } | Sort-Object)
-      $medFps = [math]::Round($sortedFps[[math]::Floor($sortedFps.Count / 2)], 2)
+      $lowerMid = [int][math]::Floor(($sortedFps.Count - 1) / 2)
+      $upperMid = [int][math]::Floor($sortedFps.Count / 2)
+      $medFps = [math]::Round(($sortedFps[$lowerMid] + $sortedFps[$upperMid]) / 2, 2)
       $minFps = [math]::Round($sortedFps[0], 2)
       $maxFps = [math]::Round($sortedFps[-1], 2)
 
@@ -518,6 +520,10 @@ if (Test-Path -LiteralPath $log) {
       Add-Line "--- STEADY 3D METRICS (AVG) ---"
       $summaryObj.PSObject.Properties | ForEach-Object {
         Add-Line ("{0,-18}: {1}" -f $_.Name, $_.Value)
+      }
+      foreach ($threshold in 75, 100) {
+        $slow = @($steady | Where-Object { $_.ms_per_frame -ge $threshold }).Count
+        Add-Line "Steady intervals averaging >= ${threshold} ms/frame: $slow/$($steady.Count)"
       }
       Add-Line ("{0,-18}: {1}" -f 'Textures_ms', (& $avg 'textures_ms'))
       Add-Line ("{0,-18}: {1}" -f 'GPU_ms', (& $avg 'gpu_ms'))
