@@ -46,6 +46,7 @@
   [switch]$TargetVariants,
   [ValidateRange(-1,2500)][int]$StagingRestMs = -1,
   [ValidateRange(-1,10000)][int]$BakeTexturesMs = -1,
+  [switch]$FrameCapture,
   [switch]$PrepareOnly,
   [switch]$WarmShadersOnly
 )
@@ -87,6 +88,7 @@ $log        = Join-Path $outDir "bench_${Tag}_${suffix}_${stamp}_stderr.log"
 $stdoutLog  = Join-Path $outDir "bench_${Tag}_${suffix}_${stamp}_stdout.log"
 $csv        = Join-Path $outDir "bench_${Tag}_${suffix}_${stamp}.csv"
 $sysCsv     = Join-Path $outDir "bench_${Tag}_${suffix}_${stamp}_sys.csv"
+$presentCsv = Join-Path $outDir "bench_${Tag}_${suffix}_${stamp}_presents.csv"
 $report     = Join-Path $outDir "diag_${Tag}_${suffix}_${stamp}_report.txt"
 $latestLink = Join-Path $root "diag_latest_report.txt"
 
@@ -117,6 +119,7 @@ $env:VICTORY_SHOW_AFTER         = "1"
 $env:VICTORY_LEVELS_ON_DEMAND   = if ($LevelsOnDemand) { $LevelsOnDemand } elseif ($Integrated) { "0" } else { "1" }
 $env:VICTORY_CARD_BUFFERS_MIN_KB = "64"
 $env:VICTORY_D3D12_DRED         = "light"
+if ($FrameCapture) { $env:VICTORY_PRESENT_TIMES = $presentCsv }
 
 # Explicit component switches allow one-at-a-time follow-up runs.
 if (!$TableMemo -and $Integrated) { $TableMemo = 'verify' }
@@ -262,6 +265,7 @@ if ($PrepareOnly) {
   Write-Host "TableMemo=$env:VICTORY_TABLE_MEMO | PartialDelta=$env:VICTORY_PARTIAL_DELTA | ExactTextureAlias=$env:VICTORY_LIST_ALIAS_EXACT"
   if ($env:VICTORY_STAGING_REST_MS) { Write-Host "StagingRestMs=$env:VICTORY_STAGING_REST_MS" }
   if ($env:VICTORY_BAKE_TEXTURES_MS) { Write-Host "BakeTexturesMs=$env:VICTORY_BAKE_TEXTURES_MS" }
+  if ($FrameCapture) { Write-Host "Present timing CSV: $presentCsv" }
   & $exe --version
   exit $LASTEXITCODE
 }
@@ -289,8 +293,13 @@ while (-not $proc.HasExited) {
     $proc.Refresh()
     $wsMB   = [math]::Round($proc.WorkingSet64 / 1MB, 0)
     $privMB = [math]::Round($proc.PrivateMemorySize64 / 1MB, 0)
+    $sampleTime = [datetimeoffset]::Now
     $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
     $freeRamMB = if ($os) { [math]::Round($os.FreePhysicalMemory / 1024, 0) } else { -1 }
+    $pageReads = if ($FrameCapture) {
+      $memoryCounters = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction SilentlyContinue
+      if ($memoryCounters) { $memoryCounters.PageReadsPersec }
+    }
     $gpuPct = -1; $vramMB = -1
     if ($hasNvSmi) {
       $nv = & nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1
@@ -316,7 +325,8 @@ while (-not $proc.HasExited) {
       [math]::Max(0, ($totalPhysRamMB - $freeRamMB) - $wsMB)
     } else { 0 }
     $sysSamples.Add([PSCustomObject]@{
-      Time              = (Get-Date).ToString('HH:mm:ss')
+      Time              = $sampleTime.ToString('HH:mm:ss')
+      Unix_ms           = $sampleTime.ToUnixTimeMilliseconds()
       ProcWS_MB         = $wsMB
       ProcPriv_MB       = $privMB
       FreeRAM_MB        = $freeRamMB
@@ -326,6 +336,7 @@ while (-not $proc.HasExited) {
       ProcSharedVRAM_MB = $procSharedVramMB
       OtherVRAM_MB      = $otherVramMB
       OtherRAM_MB       = $otherRamMB
+      SystemPageReads_s = $pageReads
     })
   } catch {}
 }
@@ -370,6 +381,7 @@ Add-Line "ExitCode:    $exitCode ($exitHex)"
 Add-Line "StderrLog:   $log"
 Add-Line "ParsedCSV:   $csv"
 Add-Line "SysCSV:      $sysCsv"
+if ($FrameCapture) { Add-Line "PresentCSV:  $presentCsv" }
 Add-Line ""
 Add-Line "--- ACTIVE ENV VARS (VICTORY_* / RUST_BACKTRACE) ---"
 Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' -or $_.Name -eq 'RUST_BACKTRACE' } | Sort-Object Name | ForEach-Object {
@@ -379,7 +391,7 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' -or $_.Name -eq 'R
 # 5. Podsumowanie RAM / VRAM / GPU z probkowania systemowego
 Add-Line ""
 Add-Line "======================================================================"
-Add-Line "SYSTEM TELEMETRY (sampled every 2s via OS + nvidia-smi)"
+Add-Line "SYSTEM TELEMETRY (OS + nvidia-smi; 2s pause between polls)"
 Add-Line "======================================================================"
 $evictCount = if (Test-Path -LiteralPath $log) {
   (Select-String -Path $log -Pattern "vram residency evicted" -SimpleMatch | Measure-Object).Count
@@ -430,7 +442,86 @@ if ($sysSamples.Count -gt 0) {
   Add-Line "(brak probek systemowych - proces zamknal sie < 2s)"
 }
 
-# 6. Parsowanie linii klatek z STDERR (cool_fox nie ma VICTORY_FRAMETIME_DUMP)
+function Get-LogTimestampMs([string]$Line) {
+  if ($Line -notmatch '^(\d{4}-\d\d-\d\dT\S+)\s') { return }
+  $timestamp = [datetimeoffset]::MinValue
+  if ([datetimeoffset]::TryParse($Matches[1], [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$timestamp)) {
+    $timestamp.ToUnixTimeMilliseconds()
+  }
+}
+
+function Add-PresentSummary($FrameRows, $Steady, $Evictions) {
+  Add-Line ""
+  Add-Line "--- PER-PRESENT TIMING (host Present completion intervals) ---"
+  if (!(Test-Path -LiteralPath $presentCsv)) {
+    Add-Line 'Present timing CSV missing. Check stderr for capture warnings.'
+    return
+  }
+
+  $windows = @($FrameRows | Where-Object { $null -ne $_.unix_ms })
+  $steadyIndices = @($Steady | ForEach-Object idx)
+  $first3d = $windows | Where-Object draws -ge 500 | Select-Object -First 1
+  $windowIndex = 0
+  $presents = @(foreach ($row in (Import-Csv -LiteralPath $presentCsv)) {
+    $time = $row.unix_ms -as [long]
+    $elapsed = $row.interval_us -as [long]
+    if (!$time -or !$elapsed -or $row.status -ne '0') { continue }
+    while ($windowIndex -lt $windows.Count -and $time -gt $windows[$windowIndex].unix_ms) {
+      $windowIndex++
+    }
+    $window = if ($windowIndex -lt $windows.Count) { $windows[$windowIndex] }
+    $phase = if (!$window -or !$first3d) { 'Unclassified' }
+      elseif ($window.idx -lt $first3d.idx) { 'Loading' }
+      elseif ($window.idx -in $steadyIndices) { 'Steady 3D' }
+      elseif ($window.draws -ge 500) { 'Other 3D' }
+      else { 'Unclassified' }
+    [pscustomobject]@{
+      Seq = [long]$row.seq
+      Frame = [long]$row.frame
+      Time = $time
+      Ms = $elapsed / 1000.0
+      PresentMs = [long]$row.present_us / 1000.0
+      FreeRamMiB = $row.free_ram_mib
+      Window = $window
+      Phase = $phase
+    }
+  })
+  if ($first3d) {
+    $first3dSec = ($first3d.unix_ms - ([datetimeoffset]$runStart).ToUnixTimeMilliseconds()) / 1000.0
+    Add-Line ('Time to first 3D sample: {0:F2} s' -f $first3dSec)
+  }
+  Add-Line 'Phases use the existing draw-count windows. Present timings are CPU-side.'
+  foreach ($phase in 'Loading', 'Other 3D', 'Steady 3D', 'Unclassified') {
+    $sorted = @($presents | Where-Object Phase -eq $phase | Sort-Object Ms)
+    if ($sorted.Count -eq 0) { continue }
+    $p95 = $sorted[[int][math]::Ceiling($sorted.Count * 0.95) - 1].Ms
+    $p99 = $sorted[[int][math]::Ceiling($sorted.Count * 0.99) - 1].Ms
+    $minutes = ($sorted | Measure-Object Ms -Sum).Sum / 60000.0
+    Add-Line ('{0}: {1} presents | p95 {2:F2} ms | p99 {3:F2} ms | worst {4:F2} ms' -f $phase, $sorted.Count, $p95, $p99, $sorted[-1].Ms)
+    foreach ($threshold in 100, 200, 500) {
+      $count = @($sorted | Where-Object Ms -ge $threshold).Count
+      Add-Line ('  Frames >= {0} ms: {1} ({2:F1}/min)' -f $threshold, $count, ($count / $minutes))
+    }
+  }
+
+  $worst = @($presents | Where-Object { $_.Phase -eq 'Steady 3D' -and $_.Ms -ge 100 } | Sort-Object Ms -Descending | Select-Object -First 5)
+  Add-Line 'Worst steady 3D hitches >= 100 ms:'
+  if (!$worst) { Add-Line '  No qualifying frames in the captured steady 3D window.' }
+  foreach ($frame in $worst) {
+    $localTime = [datetimeoffset]::FromUnixTimeMilliseconds($frame.Time).ToLocalTime().ToString('HH:mm:ss.fff')
+    $near = $sysSamples | Sort-Object { [math]::Abs($_.Unix_ms - $frame.Time) } | Select-Object -First 1
+    $pages = if ($near -and [math]::Abs($near.Unix_ms - $frame.Time) -le 5000 -and $null -ne $near.SystemPageReads_s) {
+      '{0}/s at {1:+0.00;-0.00;0.00}s' -f $near.SystemPageReads_s, (($near.Unix_ms - $frame.Time) / 1000.0)
+    } else { 'unavailable' }
+    $ram = if ($frame.FreeRamMiB) { "$($frame.FreeRamMiB) MiB" } else { 'unavailable' }
+    $evicted = @($Evictions | Where-Object { $_ -gt ($frame.Time - $frame.Ms) -and $_ -le $frame.Time }).Count
+    Add-Line ('  Present #{0} (game frame {1}) at {2}: {3:F2} ms | Present call {4:F2} ms | available RAM at frame end {5} | nearby system page reads {6} | logged VRAM evictions {7}' -f $frame.Seq, $frame.Frame, $localTime, $frame.Ms, $frame.PresentMs, $ram, $pages, $evicted)
+    $window = $frame.Window
+    Add-Line ('    Surrounding interval averages: CPU prep {0:F2} ms | copies {1:F2} ms | texture refresh {2:F2} ms | GPU wait {3:F2} ms | card wait {4:F2} ms' -f $window.cpu_prep_ms, $window.copies_ms, $window.textures_ms, $window.gpu_ms, $window.card_wait_ms)
+  }
+}
+
+# 6. Parse aggregate frame lines from stderr and match captured presents to their time windows.
 Add-Line ""
 Add-Line "======================================================================"
 Add-Line "PARSED FRAME TELEMETRY (from victory_gpu::host stderr)"
@@ -439,6 +530,8 @@ Add-Line "======================================================================
 $summaryObj = $null
 if (Test-Path -LiteralPath $log) {
   $frameRows = New-Object System.Collections.Generic.List[object]
+  $evictionTimes = New-Object System.Collections.Generic.List[long]
+  $steady = @()
   $lastCardWaitMs = 0.0
   $lastCardWaits  = 0.0
   $lastCardSentMB = 0.0
@@ -448,8 +541,14 @@ if (Test-Path -LiteralPath $log) {
 
   Get-Content -LiteralPath $log -ReadCount 2000 | ForEach-Object {
     foreach ($rawLine in $_) {
-      if ($rawLine.IndexOf('ms/frame') -lt 0 -and $rawLine.IndexOf('more waits for the card') -lt 0) { continue }
+      $eviction = $FrameCapture -and $rawLine.Contains('vram residency evicted')
+      if (!$eviction -and $rawLine.IndexOf('ms/frame') -lt 0 -and $rawLine.IndexOf('more waits for the card') -lt 0) { continue }
       $clean = Strip-Ansi $rawLine
+      if ($eviction) {
+        $stampMs = Get-LogTimestampMs $clean
+        if ($null -ne $stampMs) { $evictionTimes.Add($stampMs) }
+        continue
+      }
       $cm = $cardRx.Match($clean)
       if ($cm.Success) {
         $lastCardSentMB = [double]$cm.Groups[1].Value
@@ -461,6 +560,7 @@ if (Test-Path -LiteralPath $log) {
       if ($fm.Success) {
         $frameRows.Add([PSCustomObject]@{
           idx         = $frameRows.Count + 1
+          unix_ms     = Get-LogTimestampMs $clean
           fps         = [double]$fm.Groups[1].Value
           ms_per_frame = [double]$fm.Groups[2].Value
           cpu_prep_ms = [double]$fm.Groups[3].Value
@@ -550,6 +650,11 @@ if (Test-Path -LiteralPath $log) {
       Add-Line ("#{0} fps={1} ms={2} cpu={3} copy={4}ms/{5}MB heap={6}ms cb={7}ms cw={8}ms draws={9} drop={10}" -f `
         $_.idx, $_.fps, $_.ms_per_frame, $_.cpu_prep_ms, $_.copies_ms, $_.copies_mb, $_.heap_ms, $_.copyback_ms, $_.card_wait_ms, $_.draws, $_.dropped)
     }
+  }
+
+  if ($FrameCapture) {
+    $presentSteady = if ($rows3d.Count -gt 3) { $steady } else { @() }
+    Add-PresentSummary $frameRows $presentSteady $evictionTimes
   }
 
   # 7. Bledy, paniki, dropped pipelines, ogon stderr

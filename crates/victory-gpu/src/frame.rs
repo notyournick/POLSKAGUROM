@@ -16,6 +16,13 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+#[cfg(windows)]
+mod timing;
+#[cfg(windows)]
+pub use timing::finish_capture;
+#[cfg(windows)]
+pub(crate) use timing::{begin_present_capture, end_present_capture};
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
